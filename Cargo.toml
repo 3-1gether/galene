@@ -13,6 +13,7 @@ galene-config = { path = "crates/config", version = "0.1.0" }
 galene-diskwriter = { path = "crates/diskwriter", version = "0.1.0" }
 galene-ice = { path = "crates/ice", version = "0.1.0" }
 galene-rtputil = { path = "crates/rtputil", version = "0.1.0" }
+jiff = "1.1.1"
 
 [profile.release]
 # Whole-program optimisation: inlines across crates (webrtc-rs, tokio) on the per-packet path.

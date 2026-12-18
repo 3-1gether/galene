@@ -110,6 +110,7 @@ Chromium.
 
 ```sh
 cargo test --workspace
+cargo audit                # known vulnerabilities; GitHub runs it on every push and weekly
 ```
 
 ## Differences from Galène

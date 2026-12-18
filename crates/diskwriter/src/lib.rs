@@ -77,6 +77,9 @@ pub struct Recorder {
 impl Recorder {
     /// A recorder writing under `root` (Galène's `-recordings` directory).
     pub fn new(root: PathBuf) -> Self {
+        // The first local-time lookup loads the time zone (about a millisecond): here, not when a
+        // file opens between two packets, whose arrival times date them.
+        let _ = jiff::tz::TimeZone::system();
         Recorder { root }
     }
 
@@ -530,8 +533,8 @@ fn sanitise(s: &str) -> String {
 
 /// Creates a new file named after the local time and `username`.
 fn open_disk_file(dir: &Path, username: &str, extension: &str) -> io::Result<File> {
-    let mut filename = chrono::Local::now()
-        .format("%Y-%m-%dT%H:%M:%S%.3f")
+    let mut filename = jiff::ZonedDateTime::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3f")
         .to_string();
     if !username.is_empty() {
         filename = format!("{filename}-{}", sanitise(username));

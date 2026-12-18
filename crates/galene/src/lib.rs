@@ -211,7 +211,7 @@ impl log::Log for Logger {
     }
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) {
-            eprintln!("{} {}", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), r.args());
+            eprintln!("{} {}", jiff::ZonedDateTime::now().strftime("%Y/%m/%d %H:%M:%S"), r.args());
         }
     }
     fn flush(&self) {}

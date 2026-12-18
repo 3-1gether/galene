@@ -161,8 +161,8 @@ const BASIC: &str = "Basic YWRtaW46cHc="; // admin:pw
 const ETAG: &[(&str, &str)] = &[("etag", "\"e1\""), ("content-type", "application/json")];
 
 fn expires_in(v: &Value, secs: i64) {
-    let t = chrono::DateTime::parse_from_rfc3339(v.as_str().unwrap()).unwrap();
-    let delta = t.timestamp() - chrono::Utc::now().timestamp() - secs;
+    let t: jiff::Timestamp = v.as_str().unwrap().parse().unwrap();
+    let delta = t.as_second() - jiff::Timestamp::now().as_second() - secs;
     assert!(delta.abs() < 30, "{v} not {secs}s from now");
 }
 

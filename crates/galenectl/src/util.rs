@@ -1,7 +1,6 @@
 //! Ports of the Go library behaviour galenectl relies on: url.JoinPath,
 //! path.Match, group permissions and passwords, encoding/json output.
 
-use chrono::{DateTime, Local, Timelike};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -474,16 +473,16 @@ pub fn go_json(v: &impl Serialize, indent: bool) -> String {
 
 /// time.Time.MarshalJSON (RFC 3339 with trimmed nanoseconds) of now + ns
 pub fn time_from_now(ns: i64) -> String {
-    let t: DateTime<Local> = Local::now() + chrono::TimeDelta::nanoseconds(ns);
-    let mut s = t.format("%Y-%m-%dT%H:%M:%S").to_string();
-    let frac = t.nanosecond() % 1_000_000_000;
+    let t = jiff::ZonedDateTime::now() + jiff::SignedDuration::from_nanos(ns);
+    let mut s = t.strftime("%Y-%m-%dT%H:%M:%S").to_string();
+    let frac = t.subsec_nanosecond();
     if frac != 0 {
         s += format!(".{frac:09}").trim_end_matches('0');
     }
-    if t.offset().local_minus_utc() == 0 {
+    if t.offset().seconds() == 0 {
         s.push('Z');
     } else {
-        s += &t.format("%:z").to_string();
+        s += &t.strftime("%:z").to_string();
     }
     s
 }
@@ -748,9 +747,9 @@ mod tests {
     #[test]
     fn time_test() {
         let t = time_from_now(0);
-        let parsed = DateTime::parse_from_rfc3339(&t).unwrap();
+        let parsed: jiff::Timestamp = t.parse().unwrap();
         assert!(
-            (parsed.timestamp() - Local::now().timestamp()).abs() < 5,
+            (parsed.as_second() - jiff::Timestamp::now().as_second()).abs() < 5,
             "{t}"
         );
         if let Some(i) = t.find('.') {

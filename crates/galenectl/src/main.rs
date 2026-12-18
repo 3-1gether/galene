@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 
 use base64::Engine;
-use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use ureq::config::RedirectAuthHeaders;
@@ -102,7 +101,7 @@ struct Ctl {
 
 /// log.Fatal
 pub fn fatal(msg: impl Display) -> ! {
-    eprintln!("{} {msg}", Local::now().format("%Y/%m/%d %H:%M:%S"));
+    eprintln!("{} {msg}", jiff::ZonedDateTime::now().strftime("%Y/%m/%d %H:%M:%S"));
     exit(1)
 }
 
@@ -785,7 +784,7 @@ fn list_tokens_cmd(ctl: &Ctl, name: &str, args: &[String]) {
         fail("Option \"-group\" is required");
     }
     let u = ctl.url(&[GROUPS, &fs.str("group"), ".tokens/"]);
-    let now = Utc::now();
+    let now = jiff::Timestamp::now();
     for t in get_list(ctl, &u, "tokens") {
         if !fs.bool("l") {
             println!("{t}");
@@ -796,12 +795,14 @@ fn list_tokens_cmd(ctl: &Ctl, name: &str, args: &[String]) {
             let exp = match &tt.expires {
                 None => "(no expiration date)".to_string(),
                 Some(e) => {
-                    let e = DateTime::parse_from_rfc3339(e)
-                        .map_err(|err| format!("parsing time {e:?}: {err}"))?;
-                    if e < now {
+                    let bad = |err: jiff::Error| format!("parsing time {e:?}: {err}");
+                    // As written, in its own offset, like Go's time.Format.
+                    let written = jiff::fmt::temporal::Pieces::parse(e).map_err(bad)?;
+                    if e.parse::<jiff::Timestamp>().map_err(bad)? < now {
                         "(expired)".to_string()
                     } else {
-                        e.format("%Y-%m-%d %H:%M:%S").to_string()
+                        let time = written.time().unwrap_or(jiff::civil::Time::midnight());
+                        written.date().to_datetime(time).strftime("%Y-%m-%d %H:%M:%S").to_string()
                     }
                 }
             };

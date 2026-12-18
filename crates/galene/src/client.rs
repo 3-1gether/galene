@@ -1019,7 +1019,7 @@ impl Session {
                     id: e.id,
                     source: e.source,
                     username: e.user,
-                    time: chrono::DateTime::<chrono::Utc>::from(e.time).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    time: jiff::Timestamp::try_from(e.time).map(crate::protocol::rfc3339).unwrap_or_default(),
                     value: e.value,
                     kind: e.kind,
                     ..Message::new("chathistory")

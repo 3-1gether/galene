@@ -83,7 +83,12 @@ impl Message {
 
 /// Current time as Galène writes it (RFC 3339).
 pub fn now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    rfc3339(jiff::Timestamp::now())
+}
+
+/// [t] as Galène writes times: RFC 3339 in UTC, to the second.
+pub fn rfc3339(t: jiff::Timestamp) -> String {
+    t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
 /// A random id in Galène's format (8 bytes, unpadded base64url).
@@ -110,5 +115,11 @@ mod tests {
         assert!(parsed.value.is_none());
         let parsed: Message = serde_json::from_str(r#"{"type":"join","password":null,"permissions":null,"noecho":null}"#).unwrap();
         assert_eq!(parsed.password, "");
+    }
+
+    #[test]
+    fn times_to_the_second_in_utc() {
+        let t: jiff::Timestamp = "2026-12-18T22:30:45.987654321+01:00".parse().unwrap();
+        assert_eq!(super::rfc3339(t), "2026-12-18T21:30:45Z");
     }
 }
