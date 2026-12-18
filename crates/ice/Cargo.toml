@@ -1,0 +1,22 @@
+[package]
+name = "galene-ice"
+description = "ICE configuration and a built-in TURN server, a Rust port of Galène's ice and turnserver packages"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+log = "0.4"
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+turn = "0.17.3"
+webrtc = "0.21.3"
+webrtc-util = { version = "0.17", default-features = false, features = ["conn", "vnet"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread"] }

@@ -1,0 +1,9 @@
+[package]
+name = "galene-rtputil"
+description = "RTP helpers ported from Galène: codecs, packet map and cache, rate and jitter estimation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

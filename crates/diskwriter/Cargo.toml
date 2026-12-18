@@ -1,0 +1,18 @@
+[package]
+name = "galene-diskwriter"
+description = "Recording of published RTP streams to WebM files, a Rust port of Galène's diskwriter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes = "1"
+# local time for file names, as Galène does
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# the RTP half of `rtc` 0.21.3: `rtc::rtp::Packet` is `rtc_rtp::Packet`
+rtc-rtp = "0.21.3"
+
+[dev-dependencies]
+# rtptime, as imported by Galène's diskwriter_test.go
+galene-rtputil.workspace = true

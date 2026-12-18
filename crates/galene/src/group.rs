@@ -1,0 +1,487 @@
+//! Groups in memory (group/group.go): membership, locking, chat history, status.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Instant, SystemTime};
+
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+
+use crate::config::{self, Creds, Desc};
+use crate::media::{UpConn, UpTrack};
+use crate::protocol::Message;
+use crate::web::BaseUrl;
+
+/// Why joining failed; the client maps these to Galène's `joined`/`fail` messages.
+#[derive(Debug)]
+pub enum JoinError {
+    NeedUsername(String),
+    DuplicateUsername(String),
+    NotAuthorised(String),
+    NotFound,
+    User(String),
+    Protocol(String),
+    Internal(String),
+}
+
+/// Anything that can sit in a group: browsers, the disk recorder, WHIP publishers.
+pub trait Client: std::any::Any + Send + Sync + 'static {
+    fn id(&self) -> String;
+    fn username(&self) -> String;
+    fn permissions(&self) -> Vec<String>;
+    fn data(&self) -> Map<String, Value>;
+    fn addr(&self) -> Option<SocketAddr> {
+        None
+    }
+    fn init(&self, username: String, permissions: Vec<String>);
+    fn push_client(&self, group: &str, kind: &str, id: &str, username: &str, permissions: &[String], data: &Map<String, Value>);
+    fn push_conn(&self, g: &Arc<Group>, id: &str, up: Option<Arc<UpConn>>, tracks: Vec<Arc<UpTrack>>, replace: &str);
+    fn request_conns(&self, target: Arc<dyn Client>, g: &Arc<Group>, id: &str);
+    fn joined(&self, group: &str, kind: &str);
+    fn kick(&self, id: &str, username: Option<&str>, message: &str);
+    fn warn(&self, _oponly: bool, _message: &str) {}
+    /// Delivers a chat or user message; false if this client doesn't chat.
+    fn send(&self, _m: &Message) -> bool {
+        false
+    }
+    /// The disk recorder, so "record" can find it.
+    fn is_recorder(&self) -> bool {
+        false
+    }
+    fn close(&self) {}
+    /// Connection statistics for /galene-api/v0/.stats, if this client has any.
+    fn stats(&self) -> Option<tokio::sync::oneshot::Receiver<serde_json::Value>> {
+        None
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub struct ChatEntry {
+    pub id: String,
+    pub source: String,
+    pub user: Option<String>,
+    pub time: SystemTime,
+    pub kind: String,
+    pub value: Option<Value>,
+}
+
+const MAX_CHAT_HISTORY: usize = 50;
+
+pub struct Group {
+    pub name: String,
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
+    description: Arc<Desc>,
+    locked: Option<String>,
+    clients: Vec<Arc<dyn Client>>,
+    history: Vec<ChatEntry>,
+    timestamp: Instant,
+    data: Map<String, Value>,
+}
+
+static GROUPS: LazyLock<Mutex<HashMap<String, Arc<Group>>>> = LazyLock::new(Default::default);
+
+impl Group {
+    fn new(name: &str, description: Arc<Desc>) -> Group {
+        Group {
+            name: name.to_owned(),
+            inner: Mutex::new(Inner {
+                description,
+                locked: None,
+                clients: vec![],
+                history: vec![],
+                timestamp: Instant::now(),
+                data: Map::new(),
+            }),
+        }
+    }
+
+    pub fn description(&self) -> Arc<Desc> {
+        self.inner.lock().unwrap().description.clone()
+    }
+
+    pub fn locked(&self) -> Option<String> {
+        self.inner.lock().unwrap().locked.clone()
+    }
+
+    pub fn set_locked(&self, locked: bool, message: &str) {
+        let clients = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.locked = locked.then(|| message.to_owned());
+            inner.clients.clone()
+        };
+        for c in clients {
+            c.joined(&self.name, "change");
+        }
+    }
+
+    pub fn data(&self) -> Map<String, Value> {
+        self.inner.lock().unwrap().data.clone()
+    }
+
+    pub fn update_data(&self, d: Map<String, Value>) {
+        let clients = {
+            let mut inner = self.inner.lock().unwrap();
+            for (k, v) in d {
+                if v.is_null() {
+                    inner.data.remove(&k);
+                } else {
+                    inner.data.insert(k, v);
+                }
+            }
+            inner.clients.clone()
+        };
+        for c in clients {
+            c.joined(&self.name, "change");
+        }
+    }
+
+    pub fn client_count(&self) -> usize {
+        self.inner.lock().unwrap().clients.len()
+    }
+
+    pub fn get_clients(&self, except: Option<&str>) -> Vec<Arc<dyn Client>> {
+        let inner = self.inner.lock().unwrap();
+        inner.clients.iter().filter(|c| Some(c.id().as_str()) != except).cloned().collect()
+    }
+
+    pub fn get_client(&self, id: &str) -> Option<Arc<dyn Client>> {
+        self.inner.lock().unwrap().clients.iter().find(|c| c.id() == id).cloned()
+    }
+
+    pub fn user_exists(&self, username: &str) -> bool {
+        config::user_exists(&self.description(), username)
+    }
+
+    fn may_expire(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        !inner.description.public
+            && inner.clients.is_empty()
+            && inner.timestamp.elapsed() > inner.description.max_history_age()
+    }
+
+    pub fn clear_chat_history(&self, id: &str, user_id: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        if id.is_empty() && user_id.is_empty() {
+            inner.history.clear();
+        } else {
+            inner.history.retain(|e| !(e.source == user_id && (id.is_empty() || e.id == id)));
+        }
+    }
+
+    pub fn add_to_chat_history(&self, entry: ChatEntry) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.history.len() >= MAX_CHAT_HISTORY {
+            inner.history.remove(0);
+        }
+        inner.history.push(entry);
+    }
+
+    pub fn chat_history(&self) -> Vec<ChatEntry> {
+        let mut inner = self.inner.lock().unwrap();
+        let age = inner.description.max_history_age();
+        let now = SystemTime::now();
+        let keep_from = inner
+            .history
+            .iter()
+            .position(|e| now.duration_since(e.time).unwrap_or_default() <= age)
+            .unwrap_or(inner.history.len());
+        inner.history.drain(..keep_from);
+        inner.history.clone()
+    }
+
+    /// The group's status (Group.Status in Go). `base` is the server's external URL; without
+    /// it, location and endpoint are omitted.
+    pub fn status(&self, authentified: bool, base: Option<&BaseUrl>) -> Value {
+        let desc = self.description();
+        let mut s = Map::new();
+        s.insert("name".into(), json!(self.name));
+        let mut put = |k: &str, v: &str| {
+            if !v.is_empty() {
+                s.insert(k.into(), json!(v));
+            }
+        };
+        if !desc.redirect.is_empty() {
+            put("redirect", &desc.redirect);
+            put("displayName", &desc.display_name);
+            put("description", &desc.description);
+            return Value::Object(s);
+        }
+        if let Some(base) = base {
+            let ws = if base.scheme == "http" { "ws" } else { "wss" };
+            let root = base.path.trim_end_matches('/');
+            put("location", &format!("{}://{}{root}/group/{}/", base.scheme, base.host, self.name));
+            put("endpoint", &format!("{ws}://{}{root}/ws", base.host));
+        }
+        put("displayName", &desc.display_name);
+        put("authServer", &desc.auth_server);
+        put("authPortal", &desc.auth_portal);
+        put("description", &desc.description);
+        if authentified || desc.public {
+            if self.locked().is_some() {
+                s.insert("locked".into(), json!(true));
+            }
+            s.insert("clientCount".into(), json!(self.client_count()));
+        }
+        if authentified && config::writable_groups() {
+            s.insert("canChangePassword".into(), json!(true));
+        }
+        Value::Object(s)
+    }
+
+    /// Warns every operator (WallOps in Go).
+    pub fn wall_ops(&self, message: &str) {
+        for c in self.get_clients(None) {
+            c.warn(true, message);
+        }
+    }
+}
+
+/// Group names: no leading/trailing slash, no "." or ".." components, no backslash.
+pub fn valid_group_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('\\')
+        && !name.starts_with('.')
+        && name.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+/// Finds or creates the group, refreshing its description from disk (Add in Go).
+pub fn add(name: &str, desc: Option<Arc<Desc>>) -> Result<Arc<Group>, JoinError> {
+    if !valid_group_name(name) {
+        return Err(JoinError::User("illegal group name".into()));
+    }
+    let (g, notify) = {
+        let mut groups = GROUPS.lock().unwrap();
+        let g = match groups.get(name) {
+            Some(g) => g.clone(),
+            None => {
+                let desc = match &desc {
+                    Some(d) => d.clone(),
+                    None => config::read_desc(name)?,
+                };
+                let g = Arc::new(Group::new(name, desc));
+                groups.insert(name.to_owned(), g.clone());
+                g
+            }
+        };
+        let mut inner = g.inner.lock().unwrap();
+        let mut notify = false;
+        if let Some(d) = desc {
+            if !Arc::ptr_eq(&d, &inner.description) && *d != *inner.description {
+                inner.description = d;
+                notify = true;
+            }
+        } else if !config::desc_unchanged(name, &inner.description) {
+            match config::read_desc(name) {
+                Ok(d) => {
+                    inner.description = d;
+                    notify = true;
+                }
+                Err(e) => {
+                    if inner.clients.is_empty() {
+                        groups.remove(name);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        auto_lock_kick(&g.name, &mut inner);
+        let notify = if notify { inner.clients.clone() } else { vec![] };
+        drop(inner);
+        (g, notify)
+    };
+    for c in notify {
+        c.joined(name, "change");
+    }
+    Ok(g)
+}
+
+pub fn get(name: &str) -> Option<Arc<Group>> {
+    GROUPS.lock().unwrap().get(name).cloned()
+}
+
+pub fn get_names() -> Vec<String> {
+    GROUPS.lock().unwrap().keys().cloned().collect()
+}
+
+pub fn all() -> Vec<Arc<Group>> {
+    GROUPS.lock().unwrap().values().cloned().collect()
+}
+
+fn delete(name: &str) -> bool {
+    let mut groups = GROUPS.lock().unwrap();
+    let empty = groups.get(name).is_some_and(|g| g.inner.lock().unwrap().clients.is_empty());
+    if empty {
+        groups.remove(name);
+    }
+    empty
+}
+
+/// Authorises `c` and adds it to the group (AddClient in Go).
+pub fn add_client(name: &str, c: Arc<dyn Client>, creds: Option<Creds>) -> Result<Arc<Group>, JoinError> {
+    let g = add(name, None)?;
+    let (me, others) = {
+        let mut inner = g.inner.lock().unwrap();
+        if let Some(creds) = creds {
+            let (username, perms) = config::get_permission(&inner.description, &g.name, &creds)?;
+            c.init(username, perms.clone());
+            let op = perms.iter().any(|p| p == "op");
+            if !op {
+                if let Some(m) = &inner.locked {
+                    return Err(JoinError::User(if m.is_empty() { "this group is locked".into() } else { m.clone() }));
+                }
+                let now = SystemTime::now();
+                if inner.description.not_before.is_some_and(|t| SystemTime::from(t) > now) {
+                    return Err(JoinError::User("this group is not open yet".into()));
+                }
+                if inner.description.expires.is_some_and(|t| SystemTime::from(t) < now) {
+                    return Err(JoinError::User("this group is closed".into()));
+                }
+                if inner.description.autokick
+                    && !inner.clients.iter().any(|c| c.permissions().iter().any(|p| p == "op"))
+                {
+                    return Err(JoinError::User("there are no operators in this group".into()));
+                }
+                let max = inner.description.max_clients;
+                if max > 0 && inner.clients.len() as i64 >= max {
+                    return Err(JoinError::User("too many users".into()));
+                }
+            }
+        }
+        let id = c.id();
+        if id.is_empty() {
+            return Err(JoinError::Internal("client has empty id".into()));
+        }
+        if inner.clients.iter().any(|cc| cc.id() == id) {
+            return Err(JoinError::Protocol("duplicate client id".into()));
+        }
+        let others = inner.clients.clone();
+        inner.clients.push(c.clone());
+        inner.timestamp = Instant::now();
+        (c, others)
+    };
+
+    me.joined(&g.name, "join");
+    let (id, u, p, d) = (me.id(), me.username(), me.permissions(), me.data());
+    me.push_client(&g.name, "add", &id, &u, &p, &d);
+    for cc in others {
+        me.push_client(&g.name, "add", &cc.id(), &cc.username(), &cc.permissions(), &cc.data());
+        cc.push_client(&g.name, "add", &id, &u, &p, &d);
+    }
+    Ok(g)
+}
+
+pub fn del_client(g: &Arc<Group>, c: &dyn Client) {
+    let id = c.id();
+    let clients = {
+        let mut inner = g.inner.lock().unwrap();
+        let Some(i) = inner.clients.iter().position(|cc| cc.id() == id) else { return };
+        inner.clients.remove(i);
+        inner.timestamp = Instant::now();
+        inner.clients.clone()
+    };
+    c.joined(&g.name, "leave");
+    let username = c.username();
+    for cc in clients {
+        cc.push_client(&g.name, "delete", &id, &username, &[], &Map::new());
+    }
+    let mut inner = g.inner.lock().unwrap();
+    auto_lock_kick(&g.name, &mut inner);
+}
+
+fn auto_lock_kick(name: &str, inner: &mut Inner) {
+    let desc = &inner.description;
+    if !(desc.autolock && inner.locked.is_none()) && !desc.autokick {
+        return;
+    }
+    if inner.clients.iter().any(|c| c.permissions().iter().any(|p| p == "op")) {
+        return;
+    }
+    if desc.autolock && inner.locked.is_none() {
+        inner.locked = Some("this group is locked".into());
+        for c in &inner.clients {
+            c.joined(name, "change");
+        }
+    }
+    if desc.autokick {
+        let clients = inner.clients.clone();
+        tokio::spawn(async move {
+            for c in clients {
+                c.kick("", None, "there are no operators in this group");
+            }
+        });
+    }
+}
+
+#[derive(Serialize)]
+pub struct SubGroup {
+    pub name: String,
+    #[serde(rename = "clientCount", skip_serializing_if = "is_zero")]
+    pub client_count: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+pub fn subgroups(parent: &str) -> Vec<SubGroup> {
+    let prefix = format!("{parent}/");
+    all()
+        .into_iter()
+        .filter(|g| g.name.starts_with(&prefix))
+        .map(|g| SubGroup { client_count: g.client_count(), name: g.name.clone() })
+        .collect()
+}
+
+/// Public groups for the landing page, sorted by name.
+pub fn public(base: Option<&BaseUrl>) -> Vec<Value> {
+    let mut gs: Vec<_> = all().into_iter().filter(|g| g.description().public).collect();
+    gs.sort_by(|a, b| a.name.cmp(&b.name));
+    gs.iter().map(|g| g.status(false, base)).collect()
+}
+
+/// Periodic refresh (Update in Go): expire idle groups, reload descriptions, and load
+/// public groups so they appear on the landing page.
+pub fn update() {
+    for g in all() {
+        let deleted = g.may_expire() && delete(&g.name);
+        if !deleted {
+            let _ = add(&g.name, None);
+        }
+    }
+    for (name, desc) in config::public_descriptions() {
+        let _ = add(&name, Some(desc));
+    }
+}
+
+/// Locks every group and kicks everyone out.
+pub fn shutdown(message: &str) {
+    for g in all() {
+        g.set_locked(true, message);
+        for c in g.get_clients(None) {
+            c.kick("", None, message);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_group_name;
+
+    #[test]
+    fn group_names() {
+        for ok in ["a", "a/b", "city-watch", "a.b"] {
+            assert!(valid_group_name(ok), "{ok}");
+        }
+        for bad in ["", "/a", "a/", ".a", "a/../b", "a/./b", "a//b", "a\\b"] {
+            assert!(!valid_group_name(bad), "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/galene/group/group_test.rs"]
+mod galene_group_test;

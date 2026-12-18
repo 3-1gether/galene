@@ -1,0 +1,386 @@
+//! A Rust implementation of the Galène videoconference server, as a library: an [`App`] built
+//! on it (2gether's `twogether`) adds its own routes, web UI and settings, and calls [`main`].
+//!
+//! It reads Galène's `groups/` and `data/` files, speaks Galène's WebSocket protocol and
+//! admin API, and accepts Galène's command-line flags.
+
+pub mod api;
+pub mod client;
+pub mod config;
+pub mod disk;
+pub mod group;
+pub mod media;
+pub mod precondition;
+pub mod protocol;
+pub mod sdpfrag;
+pub mod stats;
+pub mod udpmux;
+pub mod web;
+pub mod whip;
+
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use serde_json::Value;
+use webrtc::peer_connection::RTCIceServer;
+
+pub struct Server {
+    pub data_dir: PathBuf,
+    pub groups_dir: PathBuf,
+    pub recordings_dir: PathBuf,
+    /// Serve the web UI from this directory instead of the built-in one.
+    pub static_dir: Option<PathBuf>,
+    pub insecure: bool,
+    pub udp_range: Option<(u16, u16)>,
+    pub ice: galene_ice::IceConfig,
+    /// The ICE getters are async; sessions read this snapshot synchronously.
+    ice_cache: Mutex<(Vec<galene_ice::IceServer>, Value)>,
+}
+
+static SERVER: OnceLock<Server> = OnceLock::new();
+
+/// What a program built on Galène adds to it.
+pub struct App {
+    /// The program's name: the usage text, and its crate's log lines are shown.
+    pub name: &'static str,
+    /// The built-in web UI (without -static): a file by its path.
+    pub asset: fn(&str) -> Option<rust_embed::EmbeddedFile>,
+    /// More HTTP routes, tried before the static files.
+    pub routes: fn() -> axum::Router,
+    /// Where `/` leads when the web UI has no index.html.
+    pub home: Option<&'static str>,
+    /// The codecs of a group whose description lists none; empty: Galène's.
+    pub codecs: fn(&str) -> Vec<String>,
+    /// Runs once the configuration is loaded.
+    pub init: fn(&Server),
+}
+
+impl Default for App {
+    /// Galène alone.
+    fn default() -> Self {
+        App { name: "galene", asset: |_| None, routes: axum::Router::new, home: None, codecs: |_| vec![], init: |_| {} }
+    }
+}
+
+static APP: OnceLock<App> = OnceLock::new();
+
+pub fn app() -> &'static App {
+    APP.get_or_init(App::default)
+}
+
+/// Sets the app, unless it is already set (also by a first [`app`] call): for tests; [`main`] sets it.
+pub fn set_app(app: App) {
+    let _ = APP.set(app);
+}
+
+pub fn server() -> &'static Server {
+    SERVER.get().expect("server initialised in main")
+}
+
+impl Server {
+    pub fn pc_config(&self, codecs: Vec<String>) -> media::PcConfig {
+        media::PcConfig {
+            codecs,
+            ice_servers: self
+                .ice_servers()
+                .into_iter()
+                .map(|s| RTCIceServer { urls: s.urls, username: s.username, credential: s.credential })
+                .collect(),
+            relay_only: self.ice.relay_only(),
+            udp_range: self.udp_range,
+        }
+    }
+
+    pub fn ice_servers(&self) -> Vec<galene_ice::IceServer> {
+        self.ice_cache.lock().unwrap().0.clone()
+    }
+
+    pub fn browser_ice(&self) -> Value {
+        self.ice_cache.lock().unwrap().1.clone()
+    }
+
+    async fn refresh_ice(&self) {
+        let servers = self.ice.servers().await;
+        let browser = self.ice.browser_configuration().await;
+        *self.ice_cache.lock().unwrap() = (servers, browser);
+    }
+}
+
+struct Flags {
+    http: String,
+    static_dir: String,
+    insecure: bool,
+    data: String,
+    groups: String,
+    recordings: String,
+    udp_range: String,
+    relay_only: bool,
+    turn: String,
+}
+
+const USAGE: &str = "Usage of {name}:
+  -data directory        data directory (default \"./data/\")
+  -groups directory      group description directory (default \"./groups/\")
+  -http address          web server address (default \":8443\")
+  -insecure              act as an HTTP server rather than HTTPS
+  -mdns                  gather mDNS addresses (accepted for compatibility; remote mDNS is always resolved)
+  -recordings directory  recordings directory (default \"./recordings/\")
+  -relay-only            require use of TURN relays for all media traffic
+  -static directory      web server root directory (default: the built-in web UI)
+  -turn address          built-in TURN server address (\"\" to disable) (default \"auto\")
+  -udp-range port        UDP port (multiplexing) or port1-port2 (range)";
+
+/// Go `flag` syntax, so Galène's command lines keep working: -name value, -name=value,
+/// --name, and bare booleans.
+fn parse_flags(args: impl Iterator<Item = String>) -> Result<Flags, String> {
+    let mut f = Flags {
+        http: ":8443".into(),
+        static_dir: String::new(),
+        insecure: false,
+        data: "./data/".into(),
+        groups: "./groups/".into(),
+        recordings: "./recordings/".into(),
+        udp_range: String::new(),
+        relay_only: false,
+        turn: "auto".into(),
+    };
+    let mut args = args.peekable();
+    while let Some(arg) = args.next() {
+        let Some(flag) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else {
+            return Err(format!("unexpected argument {arg}"));
+        };
+        let (name, inline) = match flag.split_once('=') {
+            Some((n, v)) => (n, Some(v.to_owned())),
+            None => (flag, None),
+        };
+        let boolean = |v: Option<String>| -> Result<bool, String> {
+            match v.as_deref() {
+                None | Some("true" | "1" | "t" | "T" | "TRUE" | "True") => Ok(true),
+                Some("false" | "0" | "f" | "F" | "FALSE" | "False") => Ok(false),
+                Some(v) => Err(format!("invalid boolean value {v:?} for -{name}")),
+            }
+        };
+        let mut value = || inline.clone().or_else(|| args.next()).ok_or(format!("flag needs an argument: -{name}"));
+        match name {
+            "http" => f.http = value()?,
+            "static" => f.static_dir = value()?,
+            "data" => f.data = value()?,
+            "groups" => f.groups = value()?,
+            "recordings" => f.recordings = value()?,
+            "udp-range" => f.udp_range = value()?,
+            "turn" => f.turn = value()?,
+            "insecure" => f.insecure = boolean(inline)?,
+            "relay-only" => f.relay_only = boolean(inline)?,
+            "mdns" => {
+                boolean(inline)?;
+            }
+            "cpuprofile" | "memprofile" | "mutexprofile" => {
+                value()?;
+                log::info!("-{name} is a Go profiling flag; ignored");
+            }
+            "h" | "help" => return Err(String::new()),
+            _ => return Err(format!("flag provided but not defined: -{name}")),
+        }
+    }
+    Ok(f)
+}
+
+/// "port1-port2" is a range of ports, one per connection; a single port is shared by all
+/// connections (the mux).
+fn parse_udp_range(s: &str) -> Result<(Option<(u16, u16)>, Option<u16>), String> {
+    if s.is_empty() {
+        return Ok((None, None));
+    }
+    let Some((a, b)) = s.split_once('-') else {
+        return s.parse::<u16>().map(|p| (None, Some(p))).map_err(|e| format!("UDP: {e}"));
+    };
+    match (a.parse::<u16>(), b.parse::<u16>()) {
+        (Ok(lo), Ok(hi)) if lo > 0 && lo <= hi => Ok((Some((lo, hi)), None)),
+        _ => Err("UDP range: bad range".into()),
+    }
+}
+
+/// Prints the helper crates' log lines (TURN, tokens, recording) like Go's log package.
+struct Logger;
+
+impl log::Log for Logger {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        let ours = m.target().starts_with("galene") || m.target().starts_with(app().name);
+        m.level() <= if ours { log::Level::Info } else { log::Level::Error }
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            eprintln!("{} {}", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
+/// Runs the server: parses the command line, serves until SIGINT or SIGTERM.
+pub fn main(app: App) {
+    set_app(app);
+    // Some glibcs (Ubuntu's 2.43) ask for transparent huge pages for every malloc arena, so each
+    // thread's first allocation pins 2 MiB: 10 of an idle server's 12 MiB of heap on a Pi.
+    // Done before the runtime starts its worker threads, which create those arenas.
+    #[cfg(target_os = "linux")]
+    // SAFETY: PR_SET_THP_DISABLE only sets a flag on this process.
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+    }
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime").block_on(run());
+}
+
+async fn run() {
+    let _ = log::set_logger(&Logger).map(|()| log::set_max_level(log::LevelFilter::Info));
+    #[allow(deprecated)] // the non-deprecated provider needs aws-lc; ring keeps the build C-free
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let flags = match parse_flags(std::env::args().skip(1)) {
+        Ok(f) => f,
+        Err(e) => {
+            if !e.is_empty() {
+                eprintln!("{e}");
+            }
+            eprintln!("{}", USAGE.replace("{name}", app().name));
+            std::process::exit(2);
+        }
+    };
+    let (udp_range, mux_port) = parse_udp_range(&flags.udp_range).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
+    if let Some(port) = mux_port
+        && let Err(e) = udpmux::start(port).await
+    {
+        eprintln!("UDP: {e}");
+        std::process::exit(1);
+    }
+
+    let data_dir = PathBuf::from(&flags.data);
+    let ice = galene_ice::IceConfig::new(&data_dir, &flags.turn, flags.relay_only);
+    let srv = Server {
+        groups_dir: PathBuf::from(&flags.groups),
+        recordings_dir: PathBuf::from(&flags.recordings),
+        static_dir: (!flags.static_dir.is_empty()).then(|| PathBuf::from(&flags.static_dir)),
+        insecure: flags.insecure,
+        udp_range,
+        ice,
+        ice_cache: Mutex::new((vec![], Value::Null)),
+        data_dir,
+    };
+    if SERVER.set(srv).is_err() {
+        unreachable!("main runs once");
+    }
+    config::init(&server().groups_dir, &server().data_dir);
+    (app().init)(server());
+
+    // Starts the built-in TURN server if required.
+    server().ice.update().await;
+    server().refresh_ice().await;
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            server().refresh_ice().await;
+        }
+    });
+    tokio::task::spawn_blocking(group::update);
+    tokio::spawn(async {
+        let mut tick = tokio::time::interval(Duration::from_secs(15 * 60));
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let _ = tokio::task::spawn_blocking(|| {
+                group::update();
+                config::expire_tokens();
+            })
+            .await;
+        }
+    });
+    tokio::spawn(async {
+        loop {
+            relay_test().await;
+            tokio::time::sleep(Duration::from_secs(12 * 3600)).await;
+        }
+    });
+
+    let serving = web::serve(&flags.http);
+    tokio::select! {
+        r = serving => if let Err(e) = r {
+            log::info!("Server: {e}");
+            std::process::exit(1);
+        },
+        _ = shutdown_signal() => {
+            group::shutdown("server is shutting down");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    let _ = server().ice.turn_server().stop().await;
+}
+
+async fn relay_test() {
+    let start = std::time::Instant::now();
+    match server().ice.relay_test(Duration::from_secs(20)).await {
+        Ok(rtt) => log::info!("Relay test successful in {:?}, RTT = {rtt:?}", start.elapsed()),
+        Err(e) => {
+            log::info!("Relay test failed: {e}");
+            log::info!("Perhaps you didn't configure a TURN server?");
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = term.recv() => {}
+    }
+}
+
+/// Go runs a package's tests one after the other; tests that touch the server's globals
+/// (group registry, configuration directories) take this lock to do the same: async tests
+/// with `SERIAL.lock().await`, others with serial_test(). Also for an app's tests (feature
+/// `test-support`).
+#[cfg(any(test, feature = "test-support"))]
+pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn serial_test() -> tokio::sync::MutexGuard<'static, ()> {
+    SERIAL.blocking_lock()
+}
+
+/// The server for in-process tests (Galène's tests call Serve once): serves `static_dir`,
+/// no TURN server. Later calls keep the first server.
+#[cfg(any(test, feature = "test-support"))]
+pub fn init_test_server(insecure: bool, static_dir: &std::path::Path) {
+    SERVER.get_or_init(|| Server {
+        data_dir: static_dir.into(),
+        groups_dir: static_dir.into(),
+        recordings_dir: static_dir.into(),
+        static_dir: Some(static_dir.into()),
+        insecure,
+        udp_range: None,
+        ice: galene_ice::IceConfig::new(static_dir, "", false),
+        ice_cache: Mutex::new((vec![], Value::Null)),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> impl Iterator<Item = String> {
+        s.split_whitespace().map(String::from).collect::<Vec<_>>().into_iter()
+    }
+
+    #[test]
+    fn go_style_flags() {
+        let f = parse_flags(args("-http :9000 --insecure -turn= -data=/tmp/d -relay-only=false")).unwrap();
+        assert_eq!((f.http.as_str(), f.insecure, f.turn.as_str(), f.data.as_str(), f.relay_only), (":9000", true, "", "/tmp/d", false));
+        assert!(parse_flags(args("-nope")).is_err());
+        assert!(parse_flags(args("-http")).is_err());
+        assert_eq!(parse_udp_range("10000-20000").unwrap(), (Some((10000, 20000)), None));
+        assert_eq!(parse_udp_range("8443").unwrap(), (None, Some(8443)));
+        assert!(parse_udp_range("20-10").is_err());
+    }
+}
