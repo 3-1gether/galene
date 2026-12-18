@@ -12,11 +12,11 @@ readme = "../../README.md"
 test-support = []
 
 [dependencies]
-aes = "0.8"
+aes = "0.9.4"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
 axum-server = { version = "0.9.2", features = ["tls-rustls-ring"] }
-base64 = "0.22"
+base64 = "0.23.1"
 jiff.workspace = true
 futures-util = { version = "0.3", features = ["sink"] }
 galene-config.workspace = true
@@ -26,7 +26,7 @@ galene-rtputil.workspace = true
 libc = "0.2"
 log = "0.4"
 mime_guess = "2"
-rand = "0.9"
+rand = "0.10.5"
 rcgen = "0.14"
 rtc = "0.21.3"
 rust-embed = { version = "8", features = ["mime-guess"] }
@@ -36,7 +36,7 @@ serde_json = "1"
 time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
 tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["fs"] }
+tower-http = { version = "0.7.1", features = ["fs"] }
 url = "2"
 webrtc = "0.21.3"
 

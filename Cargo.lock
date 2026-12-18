@@ -30,6 +30,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+dependencies = [
+ "cipher 0.5.2",
+ "cpubits",
+ "cpufeatures 0.3.2",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -964,11 +975,11 @@ dependencies = [
 name = "galene"
 version = "0.1.0"
 dependencies = [
- "aes",
+ "aes 0.9.4",
  "async-trait",
  "axum",
  "axum-server",
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures-util",
  "galene-config",
  "galene-diskwriter",
@@ -978,7 +989,7 @@ dependencies = [
  "libc",
  "log",
  "mime_guess",
- "rand 0.9.5",
+ "rand 0.10.5",
  "rcgen",
  "rtc",
  "rust-embed",
@@ -1031,7 +1042,7 @@ name = "galene-ice"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "log",
  "ring",
  "serde",
@@ -2291,7 +2302,7 @@ version = "0.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f7bba9867373acea82d3430c336dc89d108d82f9716cecc5d20fb4764d510f79"
 dependencies = [
- "aes",
+ "aes 0.8.4",
  "ccm",
  "ctr",
  "hmac 0.12.1",
@@ -3208,9 +3219,9 @@ dependencies = [
 
 [[package]]
 name = "tower-http"
-version = "0.6.11"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
+checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",

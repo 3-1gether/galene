@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
 use aes::Aes128;
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
+use aes::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use axum::extract::{ConnectInfo, Request};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -27,17 +27,17 @@ use crate::{precondition, server};
 const SDP_LIMIT: usize = 1024 * 1024;
 
 /// Session ids are encrypted in URLs so group members, who see client ids, can't guess them.
-static CIPHER: LazyLock<Aes128> = LazyLock::new(|| Aes128::new(&GenericArray::from(rand::random::<[u8; 16]>())));
+static CIPHER: LazyLock<Aes128> = LazyLock::new(|| Aes128::new(&rand::random::<[u8; 16]>().into()));
 
 pub(crate) fn new_id() -> String {
     B64.encode(rand::random::<[u8; 16]>())
 }
 
 pub(crate) fn crypt(id: &str, encrypt: bool) -> Option<String> {
-    let mut block: [u8; 16] = B64.decode(id).ok()?.try_into().ok()?;
-    let b = GenericArray::from_mut_slice(&mut block);
-    if encrypt { CIPHER.encrypt_block(b) } else { CIPHER.decrypt_block(b) }
-    Some(B64.encode(block))
+    let block: [u8; 16] = B64.decode(id).ok()?.try_into().ok()?;
+    let mut b = Block::<Aes128>::from(block);
+    if encrypt { CIPHER.encrypt_block(&mut b) } else { CIPHER.decrypt_block(&mut b) }
+    Some(B64.encode(b))
 }
 
 #[derive(Default)]
