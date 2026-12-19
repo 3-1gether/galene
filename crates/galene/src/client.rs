@@ -210,7 +210,8 @@ pub async fn serve(ws: WebSocket, addr: SocketAddr) {
             (Some(m), 1000, message)
         }
         End::Other(e) => {
-            log::info!("client {addr}: {e}");
+            // No address: it may be a person's, and logs are kept.
+            log::info!("client: {e}");
             (None, 1011, String::new())
         }
     };
@@ -327,15 +328,23 @@ impl Session {
                     c.push_conn(&g, &up.id, Some(up.clone()), up.tracks(), &replace);
                 }
             });
+            if !crate::media::claim_stream(id, &self.client.id) {
+                return Err("this stream id is someone else's".into());
+            }
             let username = self.client.username();
             let (up, answer) =
-                new_up_conn(&self.pc_config(), id, label, &self.client.id, &username, sdp, self.sink(), on_push)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                match new_up_conn(&self.pc_config(), id, label, &self.client.id, &username, sdp, self.sink(), on_push).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        crate::media::release_stream(id, &self.client.id);
+                        return Err(e.to_string());
+                    }
+                };
             self.up.insert(id.to_owned(), up);
             answer
         };
-        if !replace.is_empty() {
+        // Only one of our own streams: replacing closes it on everyone's screens (Go doesn't check).
+        if !replace.is_empty() && self.up.contains_key(replace) {
             if let Some(up) = self.up.get(id) {
                 up.set_replace(replace);
             }
@@ -634,7 +643,7 @@ impl Session {
                     JoinError::NeedUsername(s) => ("need-username", s),
                     JoinError::DuplicateUsername(s) => ("duplicate-username", s),
                     JoinError::NotAuthorised(why) => {
-                        log::info!("join {}: {why}", m.group);
+                        log::info!("join {:?}: {why}", m.group); // quoted: anyone picks the name
                         tokio::time::sleep(Duration::from_millis(200)).await;
                         ("", "not authorised".into())
                     }
@@ -642,7 +651,7 @@ impl Session {
                     JoinError::User(s) => ("", s),
                     JoinError::Protocol(s) => return Err(End::Protocol(s)),
                     JoinError::Internal(s) => {
-                        log::info!("join {}: {s}", m.group);
+                        log::info!("join {:?}: {s}", m.group);
                         ("", "internal server error".into())
                     }
                 };
@@ -782,6 +791,7 @@ impl Session {
                         Ok(())
                     };
                 }
+                #[cfg(feature = "recording")]
                 match crate::disk::start(&g) {
                     Ok(disk) => {
                         for c in g.get_clients(Some(&disk.id())) {
@@ -790,6 +800,8 @@ impl Session {
                     }
                     Err(e) => self.error(&e),
                 }
+                #[cfg(not(feature = "recording"))]
+                self.error("this server doesn't record");
             }
             "unrecord" => {
                 if !has("record") {

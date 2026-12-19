@@ -8,6 +8,7 @@
 mod description;
 mod password;
 mod store;
+pub mod throttle;
 pub mod token;
 
 use std::fs::{self, File, OpenOptions};

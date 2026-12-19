@@ -8,18 +8,29 @@ repository.workspace = true
 readme = "../../README.md"
 
 [features]
+# Everything Galène serves. An app built on the library that needs less can leave parts out
+# (default-features = false): what isn't built can't be attacked.
+default = ["group-pages", "whip", "admin-api", "recording"]
+# Galène's own web client's pages: /group/<name>/ and its .status, /public-groups.json.
+group-pages = []
+# WHIP (/group/<name>/.whip), for broadcasting software such as OBS.
+whip = ["dep:aes"]
+# The administrative API (/galene-api/), as galenectl uses it. api::check_admin is always there.
+admin-api = []
+# Recording to disk: the record group action and /recordings/.
+recording = ["dep:galene-diskwriter"]
 # The test helpers (SERIAL, init_test_server), for the tests of an app built on it.
 test-support = []
 
 [dependencies]
-aes = "0.9.4"
+aes = { version = "0.9.4", optional = true }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
 axum-server = { version = "0.9.2", features = ["tls-rustls-ring"] }
 base64 = "0.23.1"
 futures-util = { version = "0.3", features = ["sink"] }
 galene-config.workspace = true
-galene-diskwriter.workspace = true
+galene-diskwriter = { workspace = true, optional = true }
 galene-ice.workspace = true
 galene-rtputil.workspace = true
 jiff.workspace = true

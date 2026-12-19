@@ -91,6 +91,28 @@ fn main() {
 `galene::App::default()` is Galène alone. The `test-support` feature gives an app's tests the
 server's test helpers.
 
+An app can leave out the parts it doesn't use (`default-features = false`, then the features it
+wants): `group-pages` (Galène's web client's pages, `.status` and `/public-groups.json`), `whip`,
+`admin-api` (`/galene-api/`, which `galenectl` uses) and `recording`. What isn't built isn't
+served. 2gether uses none of them.
+
+## Where it differs from Galène
+
+Against abuse, it also:
+
+- keeps no group for a request that only looks at one (its page or status, WHIP's `OPTIONS`) or
+  for a join it refuses: Galène keeps one per name tried, so anyone could fill its memory;
+- gives the TURN credential only in the answer to an authorised WHIP session, not to any
+  `OPTIONS` request, and its TURN server relays only to this host and the address it advertises,
+  not to the server's network, its loopback or other hosts;
+- keeps a stream's id to the client publishing it, so a client can't take over, replace or close
+  someone else's stream;
+- limits password guessing: after five wrong passwords in a row for an account, its password
+  isn't checked for a while, doubling up to a quarter of an hour;
+- refuses changes through the admin API from other sites' pages (browsers send cached Basic
+  credentials with them);
+- logs no client addresses.
+
 ## Crates
 
 | Crate | Folder | What it is |

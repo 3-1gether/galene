@@ -98,7 +98,7 @@ impl TurnServer {
                 Ok(conn) => {
                     conn_configs.push(ConnConfig {
                         conn: Arc::new(conn),
-                        relay_addr_generator: relay_generator(a, relay),
+                        relay_addr_generator: own_only(relay_generator(a, relay), *advertised.ip()),
                     });
                     urls.push(format!("turn:{advertised}"));
                 }
@@ -108,7 +108,7 @@ impl TurnServer {
                 Ok(listener) => {
                     conn_configs.push(ConnConfig {
                         conn: Arc::new(TcpConn::new(listener)?),
-                        relay_addr_generator: relay_generator(a, relay),
+                        relay_addr_generator: own_only(relay_generator(a, relay), *advertised.ip()),
                     });
                     urls.push(format!("turn:{advertised}?transport=tcp"));
                 }
@@ -231,6 +231,99 @@ fn relay_generator(
             address: address.to_string(),
             net,
         }),
+    }
+}
+
+/// Relays only to this host (Galène, the only peer its clients need) and to the address the relay
+/// advertises: every client gets the TURN credential, and without this anyone with it could use
+/// the server to reach its local network, its loopback services, or any host. Other packets are
+/// dropped, as UDP may drop them. Not in Go Galène.
+fn own_only(
+    inner: Box<dyn RelayAddressGenerator + Send + Sync>,
+    advertised: Ipv4Addr,
+) -> Box<dyn RelayAddressGenerator + Send + Sync> {
+    Box::new(OwnOnly { inner, advertised: advertised.into() })
+}
+
+struct OwnOnly {
+    inner: Box<dyn RelayAddressGenerator + Send + Sync>,
+    advertised: IpAddr,
+}
+
+#[async_trait]
+impl RelayAddressGenerator for OwnOnly {
+    fn validate(&self) -> Result<(), turn::Error> {
+        self.inner.validate()
+    }
+
+    fn supports_family(&self, use_ipv4: bool) -> bool {
+        self.inner.supports_family(use_ipv4)
+    }
+
+    async fn allocate_conn(
+        &self,
+        use_ipv4: bool,
+        requested_port: u16,
+    ) -> Result<(Arc<dyn Conn + Send + Sync>, SocketAddr), turn::Error> {
+        let (conn, addr) = self.inner.allocate_conn(use_ipv4, requested_port).await?;
+        let filtered: Arc<dyn Conn + Send + Sync> = Arc::new(OwnOnlyConn { conn, advertised: self.advertised });
+        Ok((filtered, addr))
+    }
+}
+
+/// Whether the relay may send to `ip`: the advertised address, or one of this host's own
+/// (loopback only if that's what it advertises, as in tests).
+fn may_relay_to(ip: IpAddr, advertised: IpAddr, own: &[IpAddr]) -> bool {
+    let ip = ip.to_canonical();
+    ip == advertised.to_canonical() || (!ip.is_loopback() && own.iter().any(|o| o.to_canonical() == ip))
+}
+
+/// This host's addresses, read for each packet's check: they change (DHCP, interfaces up and down).
+fn own_addresses() -> Vec<IpAddr> {
+    webrtc_util::ifaces::ifaces()
+        .map(|ifaces| ifaces.into_iter().filter_map(|i| Some(i.addr?.ip())).collect())
+        .unwrap_or_default()
+}
+
+struct OwnOnlyConn {
+    conn: Arc<dyn Conn + Send + Sync>,
+    advertised: IpAddr,
+}
+
+#[async_trait]
+impl Conn for OwnOnlyConn {
+    async fn connect(&self, addr: SocketAddr) -> webrtc_util::Result<()> {
+        self.conn.connect(addr).await
+    }
+    async fn recv(&self, buf: &mut [u8]) -> webrtc_util::Result<usize> {
+        self.conn.recv(buf).await
+    }
+    async fn recv_from(&self, buf: &mut [u8]) -> webrtc_util::Result<(usize, SocketAddr)> {
+        self.conn.recv_from(buf).await
+    }
+    async fn send(&self, buf: &[u8]) -> webrtc_util::Result<usize> {
+        match self.conn.remote_addr() {
+            Some(a) if may_relay_to(a.ip(), self.advertised, &own_addresses()) => self.conn.send(buf).await,
+            _ => Ok(buf.len()),
+        }
+    }
+    async fn send_to(&self, buf: &[u8], target: SocketAddr) -> webrtc_util::Result<usize> {
+        if !may_relay_to(target.ip(), self.advertised, &own_addresses()) {
+            return Ok(buf.len());
+        }
+        self.conn.send_to(buf, target).await
+    }
+    fn local_addr(&self) -> webrtc_util::Result<SocketAddr> {
+        self.conn.local_addr()
+    }
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        self.conn.remote_addr()
+    }
+    async fn close(&self) -> webrtc_util::Result<()> {
+        self.conn.close().await
+    }
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
     }
 }
 
@@ -570,6 +663,54 @@ mod tests {
         let a = resolve_udp4("203.0.113.1:1194").await.unwrap();
         assert_eq!(a, SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 1), 1194));
         assert!(resolve_udp4("[::1]:1194").await.is_err());
+    }
+
+    #[test]
+    fn relays_only_to_this_host() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let (public, own) = (ip("203.0.113.1"), [ip("192.168.1.10"), ip("127.0.0.1"), ip("fe80::1")]);
+        assert!(may_relay_to(public, public, &own), "the advertised address");
+        assert!(may_relay_to(ip("192.168.1.10"), public, &own), "this host on its network");
+        assert!(may_relay_to(ip("::ffff:192.168.1.10"), public, &own));
+        assert!(!may_relay_to(ip("127.0.0.1"), public, &own), "its loopback services");
+        assert!(!may_relay_to(ip("192.168.1.1"), public, &own), "the router");
+        assert!(!may_relay_to(ip("198.51.100.7"), public, &own), "any host");
+        assert!(!may_relay_to(ip("224.0.0.251"), public, &own), "multicast");
+        let lo = ip("127.0.0.1");
+        assert!(may_relay_to(lo, lo, &own), "loopback when that's what it advertises");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn relay_drops_packets_for_other_hosts() {
+        // Listens on every address, advertises a public one: a peer on loopback isn't this host's
+        // Galène, so nothing reaches it.
+        let port = free_port();
+        let ts = TurnServer::new(&format!("203.0.113.1:{port}"));
+        ts.start_stop(false).await.unwrap();
+        let server = &ts.ice_servers().await[0];
+        let client = Client::new(ClientConfig {
+            stun_serv_addr: String::new(),
+            turn_serv_addr: format!("127.0.0.1:{port}"),
+            username: server.username.clone(),
+            password: server.credential.clone(),
+            realm: String::new(),
+            software: String::new(),
+            rto_in_ms: 0,
+            conn: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            vnet: None,
+        })
+        .await
+        .unwrap();
+        client.listen().await.unwrap();
+        let relay = client.allocate().await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        relay.send_to(b"hello", peer.local_addr().unwrap()).await.unwrap();
+        let mut buf = [0u8; 64];
+        let got = tokio::time::timeout(Duration::from_millis(800), peer.recv_from(&mut buf)).await;
+        assert!(got.is_err(), "relayed to loopback");
+        relay.close().await.unwrap();
+        client.close().await.unwrap();
+        ts.stop().await.unwrap();
     }
 
     #[tokio::test]

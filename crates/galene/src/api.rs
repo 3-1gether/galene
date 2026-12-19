@@ -54,7 +54,8 @@ fn fail_authentication() -> Response {
 pub fn global_admin_match(username: &str, password: &str) -> Result<bool, Error> {
     let conf = store().configuration()?;
     let Some(u) = conf.users.get(username) else { return Ok(false) };
-    Ok(u.password.matches(password)? && u.permissions.permissions(None).iter().any(|p| p == "admin"))
+    Ok(galene_config::throttle::matches("", username, &u.password, password)?
+        && u.permissions.permissions(None).iter().any(|p| p == "admin"))
 }
 
 /// checkGlobalAdminToken in Go.
@@ -81,7 +82,7 @@ fn is_admin_or_explicit_password(group: &str, user: &str, creds: &Creds) -> bool
     let Ok(desc) = store().get_description(group) else { return false };
     if !user.is_empty()
         && let Some(u) = desc.users.as_ref().and_then(|us| us.get(user))
-        && u.password.matches(&creds.password).unwrap_or(false)
+        && galene_config::throttle::matches(group, user, &u.password, &creds.password).unwrap_or(false)
     {
         return true;
     }
@@ -208,8 +209,15 @@ fn decode_path(p: &str) -> String {
 pub async fn handle(req: Request) -> Response {
     let headers = req.headers().clone();
     let path = decode_path(req.uri().path());
-    let mut res = match dispatch(&path, req).await {
-        Ok(r) | Err(r) => r,
+    // A browser sends the Basic credentials it has cached with any site's requests: changes only
+    // from allowed origins (or no browser at all). Go doesn't check.
+    let changes = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    let mut res = if changes && origin_allowed(&headers, true).is_none() {
+        plain(StatusCode::FORBIDDEN, "origin not allowed")
+    } else {
+        match dispatch(&path, req).await {
+            Ok(r) | Err(r) => r,
+        }
     };
     res.headers_mut().append(header::VARY, HeaderValue::from_static("Origin"));
     if let Some(Some(origin)) = origin_allowed(&headers, true)
@@ -517,6 +525,6 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "admin-api"))] // through the router's /galene-api/
 #[path = "../../../tests/galene/webserver/api_test.rs"]
 mod galene_api_test;

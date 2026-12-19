@@ -377,20 +377,23 @@ impl Description {
         }
     }
 
-    fn password_permission(&self, creds: &ClientCredentials) -> Result<&Permissions, Error> {
+    fn password_permission(&self, group: &str, creds: &ClientCredentials) -> Result<&Permissions, Error> {
         let username = creds
             .username
             .as_ref()
             .ok_or_else(|| Error::other("username not provided"))?;
         if let Some(u) = self.users.as_ref().and_then(|u| u.get(username)) {
-            return if u.password.matches(&creds.password)? {
+            return if crate::throttle::matches(group, username, &u.password, &creds.password)? {
                 Ok(&u.permissions)
             } else {
                 Err(NotAuthorised::BadPassword.into())
             };
         }
+        // The wildcard password, whatever the username: guesses count as one account's.
         match &self.wildcard_user {
-            Some(w) if w.password.matches(&creds.password).unwrap_or(false) => Ok(&w.permissions),
+            Some(w) if crate::throttle::matches(group, "*", &w.password, &creds.password).unwrap_or(false) => {
+                Ok(&w.permissions)
+            }
             _ => Err(NotAuthorised::NoSuchUsername.into()),
         }
     }
@@ -426,7 +429,7 @@ impl Description {
             }
             (username, perms)
         } else if let Some(u) = &creds.username {
-            let perms = self.password_permission(creds)?.permissions(Some(self));
+            let perms = self.password_permission(group, creds)?.permissions(Some(self));
             (u.clone(), perms)
         } else {
             return Err(Error::other("neither username nor token provided"));

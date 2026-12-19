@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use rtc::interceptor::{
@@ -757,6 +757,7 @@ impl UpConn {
 
     pub async fn close(&self) {
         self.closed.store(true, Relaxed);
+        release_stream(&self.id, &self.client_id);
         mux_release(self.mux_port);
         let _ = self.pc.close().await;
     }
@@ -779,6 +780,31 @@ impl UpConn {
 
     pub async fn remote_sdp(&self) -> Option<String> {
         self.pc.remote_description().await.map(|d| d.sdp)
+    }
+}
+
+/// The client publishing each stream id: an id is one client's until it closes that stream, so
+/// nobody can publish under another's id (and so replace their stream on everyone's screens, or
+/// close it). Go doesn't check. Ids are random, so one map for all groups.
+static PUBLISHERS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+
+/// Claims stream `id` for `client_id`: false if another client publishes it.
+pub fn claim_stream(id: &str, client_id: &str) -> bool {
+    let mut p = PUBLISHERS.lock().unwrap();
+    match p.get(id) {
+        Some(c) if c != client_id => false,
+        _ => {
+            p.insert(id.to_owned(), client_id.to_owned());
+            true
+        }
+    }
+}
+
+/// Gives up `client_id`'s claim to stream `id`.
+pub fn release_stream(id: &str, client_id: &str) {
+    let mut p = PUBLISHERS.lock().unwrap();
+    if p.get(id).is_some_and(|c| c == client_id) {
+        p.remove(id);
     }
 }
 

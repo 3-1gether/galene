@@ -160,23 +160,24 @@ pub async fn handle(dir: &str, rest: &str, req: Request) -> Response {
 }
 
 async fn endpoint(name: String, req: Request) -> Response {
-    let g = {
+    // Only whether it exists: a client joins it below.
+    {
         let name = name.clone();
-        match tokio::task::spawn_blocking(move || group::add(&name, None)).await {
-            Ok(Ok(g)) => g,
+        match tokio::task::spawn_blocking(move || group::peek(&name)).await {
+            Ok(Ok(_)) => {}
             Ok(Err(JoinError::NotFound)) => return status(StatusCode::NOT_FOUND, "not found"),
             _ => return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error"),
         }
-    };
+    }
     let headers = req.headers().clone();
-    let mut res = endpoint_inner(g, &name, req).await;
+    let mut res = endpoint_inner(&name, req).await;
     cors(&headers, &mut res);
     res
 }
 
-async fn endpoint_inner(g: Arc<Group>, name: &str, req: Request) -> Response {
+async fn endpoint_inner(name: &str, req: Request) -> Response {
     if req.method() == Method::OPTIONS {
-        let mut res = (
+        let res = (
             [
                 (header::ACCESS_CONTROL_ALLOW_METHODS, "OPTIONS, POST"),
                 (header::ACCESS_CONTROL_ALLOW_HEADERS, "Authorization, Content-Type"),
@@ -185,7 +186,8 @@ async fn endpoint_inner(g: Arc<Group>, name: &str, req: Request) -> Response {
             "",
         )
             .into_response();
-        ice_links(&mut res);
+        // No ICE servers here: OPTIONS needs no authorisation, and the TURN credential would go to
+        // anyone who asks (Go sends them). The POST's answer has them.
         return res;
     }
     if req.method() != Method::POST {
@@ -217,8 +219,9 @@ async fn endpoint_inner(g: Arc<Group>, name: &str, req: Request) -> Response {
         let (name, client) = (name.to_owned(), client.clone());
         tokio::task::spawn_blocking(move || group::add_client(&name, client, Some(creds))).await
     };
-    match joined {
-        Ok(Ok(_)) => {}
+    // The group the client joined: `g` may be one `peek` made and didn't keep.
+    let g = match joined {
+        Ok(Ok(g)) => g,
         Ok(Err(JoinError::NotAuthorised(why))) => {
             log::info!("WHIP: {why}");
             return status(StatusCode::UNAUTHORIZED, "not authorised");
@@ -229,7 +232,7 @@ async fn endpoint_inner(g: Arc<Group>, name: &str, req: Request) -> Response {
             return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
         }
         Err(_) => return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error"),
-    }
+    };
     client.state.lock().unwrap().group = Some(g.clone());
     if !client.permissions().iter().any(|p| p == "present") {
         client.close();
@@ -252,9 +255,15 @@ async fn endpoint_inner(g: Arc<Group>, name: &str, req: Request) -> Response {
     });
     let cfg = server().pc_config(g.description().codecs.clone());
     let username = client.username();
+    // Its id is ours, random: claimed so that no other client can publish under it.
+    if !crate::media::claim_stream(&id, &id) {
+        client.close();
+        return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
+    }
     let up = match new_up_conn(&cfg, &id, "", &id, &username, offer, sink, on_push).await {
         Ok((up, _)) => up,
         Err(e) => {
+            crate::media::release_stream(&id, &id);
             log::info!("WHIP offer: {e}");
             client.close();
             return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");

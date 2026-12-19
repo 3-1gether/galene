@@ -7,6 +7,7 @@
 pub mod api;
 pub mod client;
 pub mod config;
+#[cfg(feature = "recording")]
 pub mod disk;
 pub mod group;
 pub mod media;
@@ -16,6 +17,7 @@ pub mod sdpfrag;
 pub mod stats;
 pub mod udpmux;
 pub mod web;
+#[cfg(feature = "whip")]
 pub mod whip;
 
 use std::path::PathBuf;
@@ -236,6 +238,7 @@ pub fn main(app: App) {
 
 async fn run() {
     let _ = log::set_logger(&Logger).map(|()| log::set_max_level(log::LevelFilter::Info));
+    galene_config::throttle::enable(true);
     #[allow(deprecated)] // the non-deprecated provider needs aws-lc; ring keeps the build C-free
     let _ = rustls::crypto::ring::default_provider().install_default();
     let flags = match parse_flags(std::env::args().skip(1)) {
@@ -356,6 +359,7 @@ pub fn serial_test() -> tokio::sync::MutexGuard<'static, ()> {
 /// no TURN server. Later calls keep the first server.
 #[cfg(any(test, feature = "test-support"))]
 pub fn init_test_server(insecure: bool, static_dir: &std::path::Path) {
+    galene_config::throttle::reset(); // each test from no failed passwords
     SERVER.get_or_init(|| Server {
         data_dir: static_dir.into(),
         groups_dir: static_dir.into(),

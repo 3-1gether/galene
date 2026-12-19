@@ -187,6 +187,13 @@ impl TokenStore {
         Ok((st.sorted(Some(group)), etag))
     }
 
+    /// Every token, of every group, and the store's ETag.
+    pub fn all(&self) -> Result<(Vec<Stateful>, String), Error> {
+        let mut st = self.lock();
+        let etag = st.load()?;
+        Ok((st.sorted(None), etag))
+    }
+
     /// Removes tokens that expired more than a week ago.
     pub fn expire(&self) -> Result<(), Error> {
         let mut st = self.lock();
@@ -553,6 +560,18 @@ mod tests {
         s.expire().unwrap();
         assert_eq!(in_memory(&s), tokens[..4]);
         assert_eq!(read_file(&path), tokens[..4]);
+    }
+
+    #[test]
+    fn all_groups() {
+        let d = tempfile::tempdir().unwrap();
+        let s = TokenStore::new(Some(d.path().join("test.jsonl")));
+        let now = OffsetDateTime::now_utc();
+        let (a, b) = (tok("tok1", "one", Some("user"), Some(now)), tok("tok2", "two/sub", None, Some(now)));
+        s.update(a.clone(), "").unwrap();
+        s.update(b.clone(), "").unwrap();
+        assert_eq!(s.all().unwrap().0, vec![a.clone(), b]);
+        assert_eq!(s.list("one").unwrap().0, vec![a]);
     }
 }
 

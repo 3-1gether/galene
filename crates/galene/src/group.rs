@@ -303,6 +303,19 @@ pub fn get(name: &str) -> Option<Arc<Group>> {
     GROUPS.lock().unwrap().get(name).cloned()
 }
 
+/// The group as `add` gives it, except that one not running yet isn't kept: for requests that
+/// only look at it (its page or status, WHIP's OPTIONS). Go adds it, so that anyone could fill
+/// the server's memory with a group (and a copy of its description) per name they try.
+pub fn peek(name: &str) -> Result<Arc<Group>, JoinError> {
+    if get(name).is_some() {
+        return add(name, None);
+    }
+    if !valid_group_name(name) {
+        return Err(JoinError::User("illegal group name".into()));
+    }
+    Ok(Arc::new(Group::new(name, config::read_desc(name)?)))
+}
+
 pub fn get_names() -> Vec<String> {
     GROUPS.lock().unwrap().keys().cloned().collect()
 }
@@ -320,9 +333,19 @@ fn delete(name: &str) -> bool {
     empty
 }
 
-/// Authorises `c` and adds it to the group (AddClient in Go).
+/// Authorises `c` and adds it to the group (AddClient in Go). A group this created for a client it
+/// then refused isn't kept: else every failed join would leave one behind.
 pub fn add_client(name: &str, c: Arc<dyn Client>, creds: Option<Creds>) -> Result<Arc<Group>, JoinError> {
+    let existed = get(name).is_some();
     let g = add(name, None)?;
+    let r = join(g, c, creds);
+    if r.is_err() && !existed {
+        delete(name);
+    }
+    r
+}
+
+fn join(g: Arc<Group>, c: Arc<dyn Client>, creds: Option<Creds>) -> Result<Arc<Group>, JoinError> {
     let (me, others) = {
         let mut inner = g.inner.lock().unwrap();
         if let Some(creds) = creds {

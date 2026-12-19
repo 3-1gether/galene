@@ -3,31 +3,50 @@
 
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+#[cfg(feature = "recording")]
+use std::time::SystemTime;
 
 use axum::Router;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, FromRequest, Request};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+#[cfg(feature = "recording")]
+use axum::http::Method;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
 use crate::config;
+#[cfg(feature = "group-pages")]
 use crate::group::{self, JoinError};
 use crate::{app, server};
 
 pub fn router() -> Router {
-    Router::new()
-        .route("/ws", axum::routing::any(ws))
-        .route("/public-groups.json", axum::routing::get(public_groups))
-        .route("/recordings", axum::routing::any(|| async { Redirect::permanent("/recordings/") }))
-        .route("/recordings/", axum::routing::any(recordings))
-        .route("/recordings/{*rest}", axum::routing::any(recordings))
-        .route("/group/", axum::routing::any(group_page))
-        .route("/group/{*rest}", axum::routing::any(group_page))
-        .route("/galene-api/{*rest}", axum::routing::any(crate::api::handle))
-        .merge((app().routes)())
+    #[allow(unused_mut)] // with no optional parts
+    let mut r = Router::new().route("/ws", axum::routing::any(ws));
+    #[cfg(feature = "group-pages")]
+    {
+        r = r.route("/public-groups.json", axum::routing::get(public_groups));
+    }
+    #[cfg(feature = "recording")]
+    {
+        r = r
+            .route("/recordings", axum::routing::any(|| async { Redirect::permanent("/recordings/") }))
+            .route("/recordings/", axum::routing::any(recordings))
+            .route("/recordings/{*rest}", axum::routing::any(recordings));
+    }
+    #[cfg(any(feature = "group-pages", feature = "whip"))]
+    {
+        r = r
+            .route("/group/", axum::routing::any(group_page))
+            .route("/group/{*rest}", axum::routing::any(group_page));
+    }
+    #[cfg(feature = "admin-api")]
+    {
+        r = r.route("/galene-api/{*rest}", axum::routing::any(crate::api::handle));
+    }
+    r.merge((app().routes)())
         .fallback(static_files)
         .layer(axum::middleware::map_request(host_from_authority))
 }
@@ -284,12 +303,16 @@ async fn static_files(req: Request) -> Response {
         if !rel.is_empty() && !rel.ends_with('/') {
             return Redirect::permanent(&format!("{path}/")).into_response();
         }
+        let dir = rel.clone();
         rel.push_str("index.html");
         if asset(&rel).is_none() {
             if let Some(home) = app().home.filter(|_| rel == "index.html") {
                 return Redirect::to(home).into_response();
             }
-            return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+            // A directory that is there without an index is forbidden, as in Go; one that isn't
+            // there is not found (as /group/<name>/ is, without the group pages).
+            let there = server().static_dir.as_ref().is_some_and(|d| safe_join(d, &dir).is_some_and(|p| p.is_dir()));
+            return if there { (StatusCode::FORBIDDEN, "Forbidden").into_response() } else { not_found() };
         }
     }
     let mut res = serve_asset(&rel, req).await;
@@ -298,6 +321,7 @@ async fn static_files(req: Request) -> Response {
 }
 
 /// "/group/a/b/.status/rest" → ("/group/a/b", ".status", "/rest") (splitPath in Go).
+#[cfg(any(feature = "group-pages", feature = "whip"))]
 fn split_path(p: &str) -> (&str, &str, &str) {
     let Some(i) = p.find("/.") else { return (p, "", "") };
     match p[i + 1..].find('/') {
@@ -325,6 +349,7 @@ pub fn parse_group_name(prefix: &str, p: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+#[cfg(feature = "group-pages")]
 fn group_error(e: JoinError) -> Response {
     match e {
         JoinError::NotFound => not_found(),
@@ -336,6 +361,7 @@ fn group_error(e: JoinError) -> Response {
     }
 }
 
+#[cfg(any(feature = "group-pages", feature = "whip"))]
 async fn group_page(req: Request) -> Response {
     let path = req.uri().path().to_owned();
     if let Some(r) = canonical_redirect(req.headers(), &path) {
@@ -343,16 +369,25 @@ async fn group_page(req: Request) -> Response {
     }
     let (dir, kind, rest) = split_path(&path);
     match (kind, rest) {
-        (".status", "") => return group_status(dir, req.headers()),
-        (".status.json", "") => return Redirect::permanent(&format!("{dir}/.status")).into_response(),
-        (".whip", _) => return crate::whip::handle(dir, rest, req).await,
-        ("", _) => {}
-        _ => return not_found(),
+        #[cfg(feature = "group-pages")]
+        (".status", "") => group_status(dir, req.headers()),
+        #[cfg(feature = "group-pages")]
+        (".status.json", "") => Redirect::permanent(&format!("{dir}/.status")).into_response(),
+        #[cfg(feature = "whip")]
+        (".whip", _) => crate::whip::handle(dir, rest, req).await,
+        #[cfg(feature = "group-pages")]
+        ("", _) => page(&path, req).await,
+        _ => not_found(),
     }
-    let Some(name) = parse_group_name("/group/", &path) else { return not_found() };
+}
+
+/// Galène's web client for a group.
+#[cfg(feature = "group-pages")]
+async fn page(path: &str, req: Request) -> Response {
+    let Some(name) = parse_group_name("/group/", path) else { return not_found() };
     let g = match tokio::task::spawn_blocking({
         let name = name.clone();
-        move || group::add(&name, None)
+        move || group::peek(&name)
     })
     .await
     {
@@ -374,6 +409,7 @@ async fn group_page(req: Request) -> Response {
     res
 }
 
+#[cfg(feature = "group-pages")]
 fn json_response(v: &serde_json::Value) -> Response {
     (
         [(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-cache")],
@@ -382,14 +418,16 @@ fn json_response(v: &serde_json::Value) -> Response {
         .into_response()
 }
 
+#[cfg(feature = "group-pages")]
 fn group_status(dir: &str, headers: &HeaderMap) -> Response {
     let Some(name) = parse_group_name("/group/", dir) else { return not_found() };
-    match group::add(&name, None) {
+    match group::peek(&name) {
         Ok(g) => json_response(&g.status(false, request_base_url(headers).as_ref())),
         Err(e) => group_error(e),
     }
 }
 
+#[cfg(feature = "group-pages")]
 async fn public_groups(headers: HeaderMap) -> Response {
     let base = request_base_url(&headers);
     json_response(&serde_json::Value::Array(group::public(base.as_ref())))
@@ -411,6 +449,7 @@ async fn ws(req: Request) -> Response {
 }
 
 /// Basic-auth check that the user may record in `group` (checkRecordPermission in Go).
+#[cfg(feature = "recording")]
 fn record_permission(headers: &HeaderMap, group: &str) -> bool {
     let Some((user, pass)) = basic_auth(headers) else { return false };
     config::has_permission_with_password(group, &user, &pass, "record")
@@ -426,10 +465,12 @@ pub fn basic_auth(headers: &HeaderMap) -> Option<(String, String)> {
     Some((u.to_owned(), p.to_owned()))
 }
 
+#[cfg(feature = "recording")]
 fn fail_authentication(realm: &str) -> Response {
     (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, format!("basic realm=\"{realm}\""))], "Haha!").into_response()
 }
 
+#[cfg(feature = "recording")]
 async fn recordings(req: Request) -> Response {
     let path = req.uri().path().to_owned();
     if let Some(r) = canonical_redirect(req.headers(), &path) {
@@ -482,10 +523,12 @@ async fn recordings(req: Request) -> Response {
     res
 }
 
+#[cfg(feature = "recording")]
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&#34;").replace('\'', "&#39;")
 }
 
+#[cfg(feature = "recording")]
 fn recordings_index(group: &str, dir: &Path) -> Response {
     let Ok(entries) = std::fs::read_dir(dir) else { return not_found() };
     let mut files: Vec<(String, u64)> = entries
@@ -514,6 +557,7 @@ fn recordings_index(group: &str, dir: &Path) -> Response {
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], html).into_response()
 }
 
+#[cfg(feature = "recording")]
 async fn recordings_action(group: &str, req: Request) -> Response {
     let Ok(body) = axum::body::to_bytes(req.into_body(), 64 * 1024).await else {
         return (StatusCode::BAD_REQUEST, "Couldn't parse request").into_response();
@@ -546,9 +590,12 @@ mod tests {
 
     #[test]
     fn paths() {
-        assert_eq!(split_path("/group/a/b/.status"), ("/group/a/b", ".status", ""));
-        assert_eq!(split_path("/group/a/.whip/xyz"), ("/group/a", ".whip", "/xyz"));
-        assert_eq!(split_path("/group/a/"), ("/group/a/", "", ""));
+        #[cfg(any(feature = "group-pages", feature = "whip"))]
+        {
+            assert_eq!(split_path("/group/a/b/.status"), ("/group/a/b", ".status", ""));
+            assert_eq!(split_path("/group/a/.whip/xyz"), ("/group/a", ".whip", "/xyz"));
+            assert_eq!(split_path("/group/a/"), ("/group/a/", "", ""));
+        }
         assert_eq!(parse_group_name("/group/", "/group/a/b/").as_deref(), Some("a/b"));
         assert_eq!(parse_group_name("/group/", "/group/.a"), None);
         assert_eq!(parse_group_name("/group/", "/group/a/../../x").as_deref(), Some("x"));
@@ -557,7 +604,139 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+/// What this port does that Go doesn't, against abuse.
+#[cfg(all(test, feature = "group-pages", feature = "whip", feature = "admin-api"))]
+mod hardening_tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::Method;
+    use serde_json::{Map, Value};
+
+    use super::*;
+    use base64::Engine;
+    use galene_config::ClientCredentials as Creds;
+
+    use crate::group::Client;
+    use crate::media::{UpConn, UpTrack};
+    use crate::protocol::Message;
+
+    fn setup() -> (tempfile::TempDir, tempfile::TempDir) {
+        crate::init_test_server(true, &std::env::temp_dir());
+        let (groups, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(data.path().join("config.json"), r#"{"users": {"root": {"password": "pw", "permissions": "admin"}}}"#).unwrap();
+        std::fs::write(groups.path().join("rooms.json"), r#"{"auto-subgroups": true, "users": {"u": {"password": "pw"}}}"#).unwrap();
+        crate::config::init(groups.path(), data.path());
+        (groups, data)
+    }
+
+    async fn send(method: Method, uri: &str, headers: &[(&str, &str)]) -> Response {
+        let mut r = Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        router().oneshot(r.body(Body::empty()).unwrap()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn looking_keeps_no_group_and_gives_no_turn_credential() {
+        let _serial = crate::SERIAL.lock().await;
+        let _dirs = setup();
+        for (method, uri) in [
+            (Method::GET, "/group/rooms/made-up-1/.status"),
+            (Method::GET, "/group/rooms/made-up-2/"),
+            (Method::OPTIONS, "/group/rooms/made-up-3/.whip"),
+        ] {
+            let res = send(method, uri, &[]).await;
+            // The page is a 404 here only for want of galene.html (tests serve no UI).
+            assert!(res.status().is_success() || uri.ends_with("-2/"), "{uri}: {}", res.status());
+            assert!(res.headers().get(header::LINK).is_none(), "{uri}: ICE servers without authorisation");
+        }
+        for n in 1..=3 {
+            assert!(group::get(&format!("rooms/made-up-{n}")).is_none(), "made-up-{n} kept");
+        }
+        assert_eq!(send(Method::GET, "/group/nothing/.status", &[]).await.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// A client that is never told anything.
+    struct Quiet(String);
+
+    impl Client for Quiet {
+        fn id(&self) -> String {
+            self.0.clone()
+        }
+        fn username(&self) -> String {
+            String::new()
+        }
+        fn permissions(&self) -> Vec<String> {
+            vec![]
+        }
+        fn data(&self) -> Map<String, Value> {
+            Map::new()
+        }
+        fn init(&self, _: String, _: Vec<String>) {}
+        fn push_client(&self, _: &str, _: &str, _: &str, _: &str, _: &[String], _: &Map<String, Value>) {}
+        fn push_conn(&self, _: &Arc<group::Group>, _: &str, _: Option<Arc<UpConn>>, _: Vec<Arc<UpTrack>>, _: &str) {}
+        fn request_conns(&self, _: Arc<dyn Client>, _: &Arc<group::Group>, _: &str) {}
+        fn joined(&self, _: &str, _: &str) {}
+        fn kick(&self, _: &str, _: Option<&str>, _: &str) {}
+        fn send(&self, _: &Message) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_join_keeps_no_group() {
+        let _serial = crate::SERIAL.lock().await;
+        let _dirs = setup();
+        let creds = |pw: &str| Some(Creds { username: Some("u".into()), password: pw.into(), ..Default::default() });
+        assert!(group::add_client("rooms/refused", Arc::new(Quiet("c1".into())), creds("wrong")).is_err());
+        assert!(group::get("rooms/refused").is_none());
+        let c2: Arc<dyn Client> = Arc::new(Quiet("c2".into()));
+        let g = group::add_client("rooms/accepted", c2.clone(), creds("pw")).unwrap();
+        // A refused client doesn't take away a group that was there.
+        assert!(group::add_client("rooms/accepted", Arc::new(Quiet("c3".into())), creds("wrong")).is_err());
+        assert!(group::get("rooms/accepted").is_some());
+        group::del_client(&g, &*c2);
+    }
+
+    #[tokio::test]
+    async fn admin_api_changes_only_from_allowed_origins() {
+        let _serial = crate::SERIAL.lock().await;
+        let _dirs = setup();
+        let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("root:pw"));
+        let put = |origin: &'static str| {
+            let auth = auth.clone();
+            async move {
+                let mut h = vec![("Authorization", auth.as_str()), ("Content-Type", "application/json"), ("Host", "localhost")];
+                if !origin.is_empty() {
+                    h.push(("Origin", origin));
+                }
+                send(Method::PUT, "/galene-api/v0/.groups/made/", &h).await.status()
+            }
+        };
+        assert_eq!(put("https://evil.example").await, StatusCode::FORBIDDEN);
+        assert_ne!(put("http://localhost").await, StatusCode::FORBIDDEN);
+        assert_ne!(put("").await, StatusCode::FORBIDDEN);
+        // Reading isn't a change.
+        let h = [("Authorization", auth.as_str()), ("Origin", "https://evil.example")];
+        assert_eq!(send(Method::GET, "/galene-api/v0/.groups/", &h).await.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn stream_ids_stay_their_publishers() {
+        assert!(crate::media::claim_stream("hardening-stream", "dad"));
+        assert!(crate::media::claim_stream("hardening-stream", "dad"), "again, the same client");
+        assert!(!crate::media::claim_stream("hardening-stream", "mallory"));
+        crate::media::release_stream("hardening-stream", "mallory");
+        assert!(!crate::media::claim_stream("hardening-stream", "mallory"), "only its publisher releases it");
+        crate::media::release_stream("hardening-stream", "dad");
+        assert!(crate::media::claim_stream("hardening-stream", "mallory"));
+        crate::media::release_stream("hardening-stream", "mallory");
+    }
+}
+
+#[cfg(all(test, feature = "whip"))] // it uses WHIP's helpers
 #[path = "../../../tests/galene/webserver/webserver_test.rs"]
 mod galene_webserver_test;
 
