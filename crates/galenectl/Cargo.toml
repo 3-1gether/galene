@@ -9,9 +9,9 @@ repository.workspace = true
 [dependencies]
 base64 = "0.23.1"
 bcrypt = "0.19.3"
-jiff.workspace = true
 galene-config.workspace = true
 getrandom = "0.4.4"
+jiff.workspace = true
 pbkdf2 = "0.13.0"
 rpassword = "7.5.5"
 serde = { version = "1.0.230", features = ["derive"] }
