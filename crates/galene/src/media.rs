@@ -147,7 +147,7 @@ pub(crate) fn media_engine(names: &[String]) -> Result<MediaEngine> {
         for codec in codecs_from_name(name) {
             let Some(payload_type) = codec_payload_type(&codec.mime_type, &codec.sdp_fmtp_line) else { continue };
             let kind = if codec.mime_type.starts_with("audio/") { RtpCodecKind::Audio } else { RtpCodecKind::Video };
-            m.register_codec(RTCRtpCodecParameters { rtp_codec: codec, payload_type, ..Default::default() }, kind)?;
+            m.register_codec(RTCRtpCodecParameters { rtp_codec: codec, payload_type }, kind)?;
         }
     }
     configure_simulcast_extension_headers(&mut m)?;
@@ -694,6 +694,9 @@ impl UpTrack {
     }
 }
 
+/// [`new_up_conn`]'s `on_push` callback.
+pub type OnPush = Box<dyn Fn(&Arc<UpConn>) + Send + Sync>;
+
 /// A stream a client publishes.
 pub struct UpConn {
     pub id: String,
@@ -706,7 +709,7 @@ pub struct UpConn {
     pushed: AtomicBool,
     pub closed: AtomicBool,
     pending_ice: Mutex<Option<Vec<RTCIceCandidateInit>>>,
-    on_push: Box<dyn Fn(&Arc<UpConn>) + Send + Sync>,
+    on_push: OnPush,
     gathered: tokio::sync::watch::Receiver<bool>,
     mux_port: Option<u16>,
     pub reports: Reports,
@@ -780,6 +783,7 @@ impl UpConn {
 }
 
 /// Builds an up connection from the client's offer and returns it with our answer.
+#[allow(clippy::too_many_arguments)]
 pub async fn new_up_conn(
     cfg: &PcConfig,
     id: &str,
@@ -788,7 +792,7 @@ pub async fn new_up_conn(
     username: &str,
     offer: String,
     sink: EventSink,
-    on_push: Box<dyn Fn(&Arc<UpConn>) + Send + Sync>,
+    on_push: OnPush,
 ) -> Result<(Arc<UpConn>, String)> {
     let slot = Arc::new(Mutex::new(Weak::new()));
     let (gathered_tx, gathered) = tokio::sync::watch::channel(false);
@@ -1076,7 +1080,7 @@ impl DownConn {
                 .chain(codecs_from_name("opus"))
                 .filter_map(|c| {
                     let payload_type = codec_payload_type(&c.mime_type, &c.sdp_fmtp_line)?;
-                    Some(RTCRtpCodecParameters { rtp_codec: c, payload_type, ..Default::default() })
+                    Some(RTCRtpCodecParameters { rtp_codec: c, payload_type })
                 })
                 .collect();
             transceiver.set_codec_preferences(prefs).await?;
@@ -1109,7 +1113,7 @@ impl DownConn {
             return Ok(None);
         }
         self.negotiation = Negotiation::Unneeded;
-        let offer = self.pc.create_offer(Some(RTCOfferOptions { ice_restart: restart_ice, ..Default::default() })).await?;
+        let offer = self.pc.create_offer(Some(RTCOfferOptions { ice_restart: restart_ice })).await?;
         let sdp = offer.sdp.clone();
         self.pc.set_local_description(offer).await?;
         self.have_local_offer = true;

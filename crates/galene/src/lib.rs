@@ -186,9 +186,12 @@ fn parse_flags(args: impl Iterator<Item = String>) -> Result<Flags, String> {
     Ok(f)
 }
 
+/// A range of ports, one per connection, or a single port shared by all (the mux).
+type UdpRange = (Option<(u16, u16)>, Option<u16>);
+
 /// "port1-port2" is a range of ports, one per connection; a single port is shared by all
 /// connections (the mux).
-fn parse_udp_range(s: &str) -> Result<(Option<(u16, u16)>, Option<u16>), String> {
+fn parse_udp_range(s: &str) -> Result<UdpRange, String> {
     if s.is_empty() {
         return Ok((None, None));
     }
