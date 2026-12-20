@@ -123,6 +123,11 @@ Against abuse, it also:
   with the first one), drops TCP clients silent for five minutes, and serves 1024 at once;
 - logs no addresses at all: not clients', not its own, and none inside an error's text.
 
+For a shared screen (a stream labelled `screenshare`), the bitrate asked of the sender follows
+the viewers' packet loss only, not their browsers' receive estimates (REMB). Such an estimate
+follows what the browser receives, and a screen sends next to nothing while it is still, so
+Galène holds each change of a shared screen to its minimum of 200 kbit/s, on any link.
+
 An app can also name the groups clients may not join (`App::joinable`), for a group that only
 holds accounts.
 

@@ -460,6 +460,8 @@ pub struct DownStats {
     /// Loss-based estimate.
     max_bitrate: Timed,
     max_remb_bitrate: Timed,
+    /// A shared screen: the subscriber's own estimate doesn't limit it (see `get_max_bitrate`).
+    screen: bool,
     pub rate: RateEstimator,
     pub loss: Mutex<(u8, u32)>,
     rtt: AtomicU64,
@@ -479,8 +481,11 @@ impl DownStats {
         if r == u64::MAX {
             r = 512 * 1024;
         }
+        // A browser's estimate follows what it receives, and a screen sends next to nothing
+        // while it is still: taken as a limit, it held every change of a shared screen to
+        // MIN_BITRATE on any link (two frames a second, two seconds late). Loss still limits it.
         let rr = self.max_remb_bitrate.get();
-        if rr != 0 && rr < r {
+        if !self.screen && rr != 0 && rr < r {
             r = rr;
         }
         (r, layer.sid, layer.tid)
@@ -1112,7 +1117,7 @@ impl DownConn {
             transceiver.set_codec_preferences(prefs).await?;
         }
         let sender = transceiver.sender().await?.ok_or(Error::ErrRTPSenderNotExisted)?;
-        let stats = Arc::new(DownStats::default());
+        let stats = Arc::new(DownStats { screen: self.remote.label == "screenshare", ..Default::default() });
         remote.add_local(&stats);
         let limit_sid = Arc::new(AtomicBool::new(false));
         let sink = Arc::new(DownSink {
@@ -1416,6 +1421,19 @@ mod tests {
         assert_eq!(codec_payload_type("video/H264", "profile-level-id=640c1f"), None);
         assert_eq!(codec_payload_type("audio/opus", ""), Some(111));
         assert!(media_engine(&["vp8".into(), "vp9".into(), "h264".into(), "opus".into()]).is_ok());
+    }
+
+    #[test]
+    fn a_viewers_estimate_limits_a_camera_not_a_screen() {
+        let camera = DownStats::default();
+        camera.max_remb_bitrate.set(150_000);
+        assert_eq!(camera.get_max_bitrate().0, 150_000);
+        let screen = DownStats { screen: true, ..Default::default() };
+        screen.max_remb_bitrate.set(150_000);
+        assert_eq!(screen.get_max_bitrate().0, 512 * 1024);
+        // Loss still does: 20 % lost takes a tenth off.
+        screen.update_rate(51);
+        assert_eq!(screen.get_max_bitrate().0, 512_000 * (512 - 51) / 512);
     }
 
     #[test]
