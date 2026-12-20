@@ -2,7 +2,7 @@
 //! connection carries what a client publishes (the client offers, we answer), a *down*
 //! connection carries one published stream to one subscriber (we offer).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -708,6 +708,7 @@ pub struct UpConn {
     replace: Mutex<String>,
     pushed: AtomicBool,
     pub closed: AtomicBool,
+    claim: Mutex<Option<Claim>>,
     pending_ice: Mutex<Option<Vec<RTCIceCandidateInit>>>,
     on_push: OnPush,
     gathered: tokio::sync::watch::Receiver<bool>,
@@ -757,7 +758,7 @@ impl UpConn {
 
     pub async fn close(&self) {
         self.closed.store(true, Relaxed);
-        release_stream(&self.id, &self.client_id);
+        self.claim.lock().unwrap().take(); // the id is free again
         mux_release(self.mux_port);
         let _ = self.pc.close().await;
     }
@@ -783,28 +784,25 @@ impl UpConn {
     }
 }
 
-/// The client publishing each stream id: an id is one client's until it closes that stream, so
+/// The stream ids being published: an id is one connection's until it closes that stream, so
 /// nobody can publish under another's id (and so replace their stream on everyone's screens, or
-/// close it). Go doesn't check. Ids are random, so one map for all groups.
-static PUBLISHERS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+/// close it). Go doesn't check. Ids are random, so one set for all groups.
+static PUBLISHERS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
-/// Claims stream `id` for `client_id`: false if another client publishes it.
-pub fn claim_stream(id: &str, client_id: &str) -> bool {
-    let mut p = PUBLISHERS.lock().unwrap();
-    match p.get(id) {
-        Some(c) if c != client_id => false,
-        _ => {
-            p.insert(id.to_owned(), client_id.to_owned());
-            true
-        }
+/// A stream id held by the [`UpConn`] publishing it, free again when this is dropped. Whoever
+/// holds it is the owner: clients choose their own ids, so those can't tell two connections apart.
+pub struct Claim(String);
+
+impl Claim {
+    /// Claims stream `id`: `None` while a connection publishes it.
+    pub fn new(id: &str) -> Option<Claim> {
+        PUBLISHERS.lock().unwrap().insert(id.to_owned()).then(|| Claim(id.to_owned()))
     }
 }
 
-/// Gives up `client_id`'s claim to stream `id`.
-pub fn release_stream(id: &str, client_id: &str) {
-    let mut p = PUBLISHERS.lock().unwrap();
-    if p.get(id).is_some_and(|c| c == client_id) {
-        p.remove(id);
+impl Drop for Claim {
+    fn drop(&mut self) {
+        PUBLISHERS.lock().unwrap().remove(&self.0);
     }
 }
 
@@ -820,6 +818,7 @@ pub async fn new_up_conn(
     sink: EventSink,
     on_push: OnPush,
 ) -> Result<(Arc<UpConn>, String)> {
+    let claim = Claim::new(id).ok_or_else(|| Error::Other("this stream id is someone else's".into()))?;
     let slot = Arc::new(Mutex::new(Weak::new()));
     let (gathered_tx, gathered) = tokio::sync::watch::channel(false);
     let handler = Handler { id: id.to_owned(), sink, up: slot.clone(), gathered: gathered_tx, mux_port: None };
@@ -835,6 +834,7 @@ pub async fn new_up_conn(
         replace: Mutex::new(String::new()),
         pushed: AtomicBool::new(false),
         closed: AtomicBool::new(false),
+        claim: Mutex::new(Some(claim)),
         pending_ice: Mutex::new(Some(vec![])),
         on_push,
         gathered,

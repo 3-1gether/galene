@@ -255,15 +255,9 @@ async fn endpoint_inner(name: &str, req: Request) -> Response {
     });
     let cfg = server().pc_config(g.description().codecs.clone());
     let username = client.username();
-    // Its id is ours, random: claimed so that no other client can publish under it.
-    if !crate::media::claim_stream(&id, &id) {
-        client.close();
-        return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
-    }
     let up = match new_up_conn(&cfg, &id, "", &id, &username, offer, sink, on_push).await {
         Ok((up, _)) => up,
         Err(e) => {
-            crate::media::release_stream(&id, &id);
             log::info!("WHIP offer: {e}");
             client.close();
             return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");

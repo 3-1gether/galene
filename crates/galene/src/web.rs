@@ -1,7 +1,7 @@
 //! HTTP(S) front end (webserver/webserver.go): static files, group pages, status, the
 //! WebSocket endpoint, recordings, the admin API and WHIP.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 #[cfg(feature = "recording")]
@@ -49,12 +49,42 @@ pub fn router() -> Router {
     r.merge((app().routes)())
         .fallback(static_files)
         .layer(axum::middleware::map_request(host_from_authority))
+        .layer(axum::middleware::from_fn(with_sender))
+}
+
+tokio::task_local! {
+    static SENDER: IpAddr;
+}
+
+/// Who sent the request this task is answering, for [`galene_config::throttle::from_sender`]:
+/// someone guessing a password then makes only themselves wait. Compared, never stored or logged.
+pub fn sender() -> Option<IpAddr> {
+    SENDER.try_with(|s| *s).ok()
+}
+
+/// The address a request came from: the peer's, or behind a reverse proxy on this host the one
+/// it reports, the last in X-Forwarded-For (the proxy adds that one; a client can write the rest).
+fn sender_of(peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+    let peer = peer.ip().to_canonical();
+    if !peer.is_loopback() {
+        return peer;
+    }
+    let reported = headers.get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok());
+    reported.and_then(|v| v.rsplit(',').next()).and_then(|a| a.trim().parse().ok()).unwrap_or(peer)
+}
+
+async fn with_sender(req: Request, next: axum::middleware::Next) -> Response {
+    match req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| sender_of(c.0, req.headers())) {
+        Some(who) => SENDER.scope(who, next.run(req)).await,
+        None => next.run(req).await,
+    }
 }
 
 pub async fn serve(addr: &str) -> std::io::Result<()> {
     let make = router().into_make_service_with_connect_info::<SocketAddr>();
     let addr = resolve(addr).await?;
-    log::info!("{} listening on {}://{addr}", app().name, if server().insecure { "http" } else { "https" });
+    // The port, never the address: logs are kept.
+    log::info!("{} listening on {} port {}", app().name, if server().insecure { "http" } else { "https" }, addr.port());
     if server().insecure {
         let listener = tokio::net::TcpListener::bind(addr).await?;
         axum::serve(listener, make).await
@@ -292,6 +322,12 @@ async fn static_files(req: Request) -> Response {
     if let Some(r) = canonical_redirect(req.headers(), &path) {
         return r;
     }
+    // One spelling for a file: "//page.html" would be the same file as "/page.html" here, but
+    // not the same route, so an app's own route for a page (and its headers) could be got round.
+    if path.starts_with("//") {
+        let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
+        return Redirect::permanent(&format!("/{}{query}", path.trim_start_matches('/'))).into_response();
+    }
     let mut rel = path.trim_start_matches('/').to_owned();
     let is_dir = rel.is_empty()
         || rel.ends_with('/')
@@ -434,16 +470,14 @@ async fn public_groups(headers: HeaderMap) -> Response {
 }
 
 async fn ws(req: Request) -> Response {
-    let addr = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0)
-        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+    let sender = peer.map(|p| sender_of(p, req.headers()));
+    let addr = peer.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
     if origin_allowed(req.headers(), false).is_none() {
         return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
     }
     match WebSocketUpgrade::from_request(req, &()).await {
-        Ok(upgrade) => upgrade.max_message_size(1 << 20).on_upgrade(move |socket| crate::client::serve(socket, addr)),
+        Ok(upgrade) => upgrade.max_message_size(1 << 20).on_upgrade(move |socket| crate::client::serve(socket, addr, sender)),
         Err(e) => e.into_response(),
     }
 }
@@ -723,16 +757,48 @@ mod hardening_tests {
         assert_eq!(send(Method::GET, "/galene-api/v0/.groups/", &h).await.status(), StatusCode::OK);
     }
 
+    #[tokio::test]
+    async fn a_file_has_one_address() {
+        let _serial = crate::SERIAL.lock().await;
+        let _dirs = setup();
+        for (asked, to) in [("//index.html", "/index.html"), ("///a/b.html?x=1", "/a/b.html?x=1"), ("//evil.example/", "/evil.example/")] {
+            let res = send(Method::GET, asked, &[]).await;
+            assert_eq!(res.status(), StatusCode::PERMANENT_REDIRECT, "{asked}");
+            assert_eq!(res.headers()[header::LOCATION], to, "{asked}");
+        }
+    }
+
+    #[test]
+    fn the_sender_is_the_peer_or_what_a_local_proxy_reports() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let from = |peer: &str, forwarded: &[&str]| {
+            let mut h = HeaderMap::new();
+            for f in forwarded {
+                h.append("x-forwarded-for", HeaderValue::from_str(f).unwrap());
+            }
+            sender_of(SocketAddr::new(ip(peer), 40000), &h)
+        };
+        assert_eq!(from("203.0.113.5", &[]), ip("203.0.113.5"));
+        // Only a proxy on this host is believed: anyone else could write the header.
+        assert_eq!(from("203.0.113.5", &["198.51.100.1"]), ip("203.0.113.5"));
+        assert_eq!(from("127.0.0.1", &["198.51.100.1"]), ip("198.51.100.1"));
+        assert_eq!(from("::1", &["198.51.100.1"]), ip("198.51.100.1"));
+        // The last one is the proxy's; those before it are the client's own claim.
+        assert_eq!(from("127.0.0.1", &["192.0.2.9, 198.51.100.1"]), ip("198.51.100.1"));
+        assert_eq!(from("127.0.0.1", &["192.0.2.9", "192.0.2.8, 2001:db8::7"]), ip("2001:db8::7"));
+        assert_eq!(from("127.0.0.1", &["nonsense"]), ip("127.0.0.1"));
+        assert_eq!(from("127.0.0.1", &[]), ip("127.0.0.1"));
+    }
+
     #[test]
     fn stream_ids_stay_their_publishers() {
-        assert!(crate::media::claim_stream("hardening-stream", "dad"));
-        assert!(crate::media::claim_stream("hardening-stream", "dad"), "again, the same client");
-        assert!(!crate::media::claim_stream("hardening-stream", "mallory"));
-        crate::media::release_stream("hardening-stream", "mallory");
-        assert!(!crate::media::claim_stream("hardening-stream", "mallory"), "only its publisher releases it");
-        crate::media::release_stream("hardening-stream", "dad");
-        assert!(crate::media::claim_stream("hardening-stream", "mallory"));
-        crate::media::release_stream("hardening-stream", "mallory");
+        use crate::media::Claim;
+        let dad = Claim::new("hardening-stream").expect("free");
+        // Whoever asks: a second connection may give the publisher's own client id.
+        assert!(Claim::new("hardening-stream").is_none());
+        assert!(Claim::new("hardening-stream").is_none(), "a refused claim frees nothing");
+        drop(dad);
+        assert!(Claim::new("hardening-stream").is_some(), "free once its publisher closes it");
     }
 }
 

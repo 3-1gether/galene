@@ -1,7 +1,7 @@
 //! A browser speaking Galène's protocol over WebSocket (rtpconn/webclient.go).
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,13 @@ use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 
 /// TWOGETHER_DEBUG=1 logs the signalling messages of every client.
 static DEBUG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("TWOGETHER_DEBUG").is_some());
+
+/// Streams a connection may publish at once (a camera, a screen, a few more): each takes ports
+/// and open files, so without a limit one client could use up the server's. Go has none.
+const MAX_UP_STREAMS: usize = 8;
+/// How long a connection may be in no group: one that never joins would hold its place (an open
+/// file) for as long as it liked, and a thousand of them all the server has. Go has no limit.
+const JOIN_WITHIN: Duration = Duration::from_secs(20);
 
 enum Out {
     Text(String),
@@ -56,6 +63,8 @@ struct State {
 pub struct WebClient {
     id: String,
     addr: SocketAddr,
+    /// Who connected, when known: wrong passwords count against them (never shown or logged).
+    sender: Option<IpAddr>,
     state: Mutex<State>,
     actions: mpsc::UnboundedSender<Action>,
     out: mpsc::UnboundedSender<Out>,
@@ -156,7 +165,7 @@ struct Session {
 }
 
 /// Runs one WebSocket connection to completion (StartClient in Go).
-pub async fn serve(ws: WebSocket, addr: SocketAddr) {
+pub async fn serve(ws: WebSocket, addr: SocketAddr, sender: Option<IpAddr>) {
     let (mut sink, mut stream) = ws.split();
     let first: Result<Option<Result<WsMessage, axum::Error>>, _> = tokio::time::timeout(Duration::from_secs(15), stream.next()).await;
     let Ok(Some(Ok(WsMessage::Text(text)))) = first else { return };
@@ -172,7 +181,7 @@ pub async fn serve(ws: WebSocket, addr: SocketAddr) {
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
     let (act_tx, act_rx) = mpsc::unbounded_channel();
-    let client = Arc::new(WebClient { id: hello.id, addr, state: Mutex::default(), actions: act_tx, out: out_tx });
+    let client = Arc::new(WebClient { id: hello.id, addr, sender, state: Mutex::default(), actions: act_tx, out: out_tx });
     let writer = tokio::spawn(async move {
         while let Some(out) = out_rx.recv().await {
             let msg = match out {
@@ -249,6 +258,7 @@ impl Session {
         }
         let mut ticker = tokio::time::interval(Duration::from_secs(10));
         let mut last_read = Instant::now();
+        let mut last_in_group = Instant::now();
         loop {
             let result = tokio::select! {
                 msg = stream.next() => match msg {
@@ -265,8 +275,13 @@ impl Session {
                 },
                 Some(a) = actions.recv() => self.handle_action(a).await,
                 _ = ticker.tick() => {
+                    if self.client.group().is_some() {
+                        last_in_group = Instant::now();
+                    }
                     if last_read.elapsed() > Duration::from_secs(45) {
                         Err(End::Other("client is dead".into()))
+                    } else if last_in_group.elapsed() > JOIN_WITHIN {
+                        Err(End::Protocol("you must join a group".into()))
                     } else {
                         // Some reverse proxies time out idle connections at 60 seconds.
                         if last_read.elapsed() > Duration::from_secs(20) {
@@ -321,6 +336,11 @@ impl Session {
             renegotiated.await.map_err(|e| e.to_string())?
         } else {
             let g = self.client.group().ok_or("join a group first")?;
+            // Not counting the one this offer replaces.
+            let replacing = !replace.is_empty() && self.up.contains_key(replace);
+            if self.up.len() - usize::from(replacing) >= MAX_UP_STREAMS {
+                return Err("too many streams".into());
+            }
             let me = self.client.id.clone();
             let on_push = Box::new(move |up: &Arc<UpConn>| {
                 let replace = up.replace(true);
@@ -328,18 +348,10 @@ impl Session {
                     c.push_conn(&g, &up.id, Some(up.clone()), up.tracks(), &replace);
                 }
             });
-            if !crate::media::claim_stream(id, &self.client.id) {
-                return Err("this stream id is someone else's".into());
-            }
             let username = self.client.username();
-            let (up, answer) =
-                match new_up_conn(&self.pc_config(), id, label, &self.client.id, &username, sdp, self.sink(), on_push).await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        crate::media::release_stream(id, &self.client.id);
-                        return Err(e.to_string());
-                    }
-                };
+            let (up, answer) = new_up_conn(&self.pc_config(), id, label, &self.client.id, &username, sdp, self.sink(), on_push)
+                .await
+                .map_err(|e| e.to_string())?;
             self.up.insert(id.to_owned(), up);
             answer
         };
@@ -635,7 +647,9 @@ impl Session {
         self.client.state.lock().unwrap().data = m.data.clone().unwrap_or_default();
         let creds = Creds { username: m.username.clone(), password: m.password.clone(), token: m.token.clone(), system: false };
         // Password hashing may be slow; don't stall the other tasks on this thread.
-        let joined = tokio::task::block_in_place(|| group::add_client(&m.group, self.me(), Some(creds)));
+        let joined = tokio::task::block_in_place(|| {
+            galene_config::throttle::from_sender(self.client.sender, || group::add_client(&m.group, self.me(), Some(creds)))
+        });
         let g = match joined {
             Ok(g) => g,
             Err(e) => {

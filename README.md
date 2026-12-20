@@ -105,13 +105,26 @@ Against abuse, it also:
 - gives the TURN credential only in the answer to an authorised WHIP session, not to any
   `OPTIONS` request, and its TURN server relays only to this host and the address it advertises,
   not to the server's network, its loopback or other hosts;
-- keeps a stream's id to the client publishing it, so a client can't take over, replace or close
-  someone else's stream;
+- keeps a stream's id to the connection publishing it, so a client can't take over, replace or
+  close someone else's stream, whatever client id it gives;
+- lets a connection publish eight streams at once, and closes one that is in no group for twenty
+  seconds: each takes open files, and Galène has no limit on either;
 - limits password guessing: after five wrong passwords in a row for an account, its password
-  isn't checked for a while, doubling up to a quarter of an hour;
+  isn't checked for a while, doubling up to a quarter of an hour. The wait is the sender's own,
+  so guessing at an account doesn't lock its owner out, until fifty wrong ones from all senders
+  together. Behind a reverse proxy on the same host, the sender is the last address in
+  `X-Forwarded-For`, which the proxy must set; an address is only compared, as a keyed hash;
 - refuses changes through the admin API from other sites' pages (browsers send cached Basic
   credentials with them);
-- logs no client addresses.
+- raises its limit on open files to the hard limit when it starts;
+- redirects a path with doubled leading slashes to the plain one, so a file has one address and
+  an app's own route for a page can't be got round;
+- keeps its TURN server's TCP side open when a client's session ends (the listener used to stop
+  with the first one), drops TCP clients silent for five minutes, and serves 1024 at once;
+- logs no addresses at all: not clients', not its own, and none inside an error's text.
+
+An app can also name the groups clients may not join (`App::joinable`), for a group that only
+holds accounts.
 
 ## Crates
 

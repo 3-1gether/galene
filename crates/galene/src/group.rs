@@ -336,6 +336,10 @@ fn delete(name: &str) -> bool {
 /// Authorises `c` and adds it to the group (AddClient in Go). A group this created for a client it
 /// then refused isn't kept: else every failed join would leave one behind.
 pub fn add_client(name: &str, c: Arc<dyn Client>, creds: Option<Creds>) -> Result<Arc<Group>, JoinError> {
+    // Not for clients (the recorder has no credentials): as a group that isn't there, which tells nothing.
+    if creds.is_some() && !(crate::app().joinable)(name) {
+        return Err(JoinError::NotFound);
+    }
     let existed = get(name).is_some();
     let g = add(name, None)?;
     let r = join(g, c, creds);

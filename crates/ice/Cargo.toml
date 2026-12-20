@@ -19,4 +19,4 @@ webrtc = "0.21.3"
 webrtc-util = { version = "0.17", default-features = false, features = ["conn", "vnet"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }

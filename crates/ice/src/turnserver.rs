@@ -13,7 +13,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, mpsc};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use turn::auth::{AuthHandler, generate_auth_key};
 use turn::relay::RelayAddressGenerator;
 use turn::relay::relay_none::RelayAddressGeneratorNone;
@@ -27,6 +27,11 @@ use crate::{CredentialType, IceServer};
 
 const USERNAME: &str = "galene";
 const REALM: &str = "galene.org";
+/// A TCP client that sends nothing for this long is dropped: a relay in use is never this quiet,
+/// and a phone that vanished without closing would hold its connection for ever.
+const TCP_IDLE: Duration = Duration::from_secs(5 * 60);
+/// TCP clients served at once; more are refused, so they can't use up the server's open files.
+const MAX_TCP: usize = 1024;
 
 /// Galène's built-in TURN server (IPv4 only, UDP and TCP).
 ///
@@ -43,6 +48,8 @@ pub struct TurnServer {
 struct Running {
     server: Server,
     ice_server: IceServer,
+    /// The TCP listeners' accept loops, stopped with the server.
+    tcp: Vec<AbortHandle>,
 }
 
 impl TurnServer {
@@ -91,6 +98,7 @@ impl TurnServer {
 
         let mut conn_configs = Vec::new();
         let mut urls = Vec::new();
+        let mut tcp = Vec::new();
         for (a, relay) in listen {
             let s = SocketAddrV4::new(a, addr.port());
             let advertised = SocketAddrV4::new(relay.unwrap_or(a), addr.port());
@@ -102,24 +110,26 @@ impl TurnServer {
                     });
                     urls.push(format!("turn:{advertised}"));
                 }
-                Err(e) => log::warn!("TURN: listenPacket({s}): {e}"),
+                Err(e) => log::warn!("TURN: listenPacket(port {}): {e}", s.port()),
             }
             match TcpListener::bind(s).await {
                 Ok(listener) => {
+                    let conn = TcpConn::new(listener)?;
+                    tcp.push(conn.accept.abort_handle());
                     conn_configs.push(ConnConfig {
-                        conn: Arc::new(TcpConn::new(listener)?),
+                        conn: Arc::new(conn),
                         relay_addr_generator: own_only(relay_generator(a, relay), *advertised.ip()),
                     });
                     urls.push(format!("turn:{advertised}?transport=tcp"));
                 }
-                Err(e) => log::warn!("TURN: listen({s}): {e}"),
+                Err(e) => log::warn!("TURN: listen(port {}): {e}", s.port()),
             }
         }
         if conn_configs.is_empty() {
             return Err(io::Error::other("couldn't establish any listeners"));
         }
 
-        log::info!("Starting built-in TURN server on {addr}");
+        log::info!("Starting built-in TURN server on port {}", addr.port()); // never the address
         let server = Server::new(ServerConfig {
             conn_configs,
             realm: REALM.to_owned(),
@@ -138,6 +148,7 @@ impl TurnServer {
                 credential: password,
                 credential_type: CredentialType::Password,
             },
+            tcp,
         });
         Ok(())
     }
@@ -148,6 +159,7 @@ impl TurnServer {
             return Ok(());
         };
         log::info!("Stopping built-in TURN server");
+        running.tcp.iter().for_each(AbortHandle::abort);
         running.server.close().await.map_err(io::Error::other)
     }
 
@@ -178,7 +190,7 @@ async fn resolve_udp4(addr: &str) -> io::Result<SocketAddrV4> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("invalid address {addr}"),
+            "invalid address",
         )
     };
     let (host, port) = addr.rsplit_once(':').ok_or_else(invalid)?;
@@ -192,7 +204,7 @@ async fn resolve_udp4(addr: &str) -> io::Result<SocketAddrV4> {
             SocketAddr::V4(a) => Some(a),
             SocketAddr::V6(_) => None,
         })
-        .ok_or_else(|| io::Error::other(format!("no suitable address for {addr}")))
+        .ok_or_else(|| io::Error::other("no suitable address"))
 }
 
 /// Returns the public IPv4 addresses of the host: global unicast and not
@@ -403,9 +415,11 @@ async fn accept_loop(
     loop {
         tokio::select! {
             r = listener.accept() => match r {
-                Ok((stream, addr)) => {
+                // over the limit: dropped, which closes it
+                Ok((stream, addr)) if connections.len() < MAX_TCP => {
                     connections.spawn(serve_tcp(stream, addr, tx.clone(), writers.clone()));
                 }
+                Ok(_) => {}
                 Err(e) => {
                     log::warn!("TURN: accept: {e}");
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -433,7 +447,7 @@ async fn serve_tcp(
         }
     };
     let read = async {
-        while let Ok(frame) = read_frame(&mut r).await {
+        while let Ok(Ok(frame)) = tokio::time::timeout(TCP_IDLE, read_frame(&mut r)).await {
             if tx.send((frame, addr)).await.is_err() {
                 break;
             }
@@ -474,11 +488,11 @@ impl Conn for TcpConn {
     }
 
     async fn send_to(&self, buf: &[u8], target: SocketAddr) -> webrtc_util::Result<usize> {
-        let writer = self.writers.lock().unwrap().get(&target).cloned();
-        let writer = writer.ok_or(io::Error::from(io::ErrorKind::NotConnected))?;
-        // like UDP, drop rather than block the server when the client is slow
+        // like UDP, drop rather than fail when the client has gone (an error would be logged for
+        // each one that left), or block the server when it is slow
+        let Some(writer) = self.writers.lock().unwrap().get(&target).cloned() else { return Ok(buf.len()) };
         if writer.try_send(buf.to_vec()).is_err() {
-            log::debug!("TURN: dropping packet to {target}");
+            log::debug!("TURN: dropping a packet for a slow client");
         }
         Ok(buf.len())
     }
@@ -491,8 +505,9 @@ impl Conn for TcpConn {
         None
     }
 
+    /// Nothing: the TURN server calls this whenever one client's allocation ends, and the
+    /// listener serves them all. [`TurnServer::stop`] and `Drop` stop it.
     async fn close(&self) -> webrtc_util::Result<()> {
-        self.accept.abort();
         Ok(())
     }
 
@@ -724,5 +739,50 @@ mod tests {
         assert_eq!(read_frame(&mut r).await.unwrap().len(), 12);
         assert!(r.is_empty());
         assert!(read_frame(&mut &[0xc0u8, 0, 0, 0][..]).await.is_err());
+    }
+
+    async fn tcp_client(port: u16) -> Arc<TcpClientConn> {
+        let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (local, peer) = (stream.local_addr().unwrap(), stream.peer_addr().unwrap());
+        let (r, w) = stream.into_split();
+        Arc::new(TcpClientConn { local, peer, r: Mutex::new(r), w: Mutex::new(w) })
+    }
+
+    /// The TURN server closes its socket whenever an allocation ends: the TCP listener, which
+    /// serves every client, must outlive that.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tcp_serves_clients_one_after_another() {
+        let port = free_port();
+        let ts = TurnServer::new(&format!("127.0.0.1:{port}"));
+        ts.start().await.unwrap();
+        let server = &ts.ice_servers().await[0];
+        for _ in 0..3 {
+            relay_roundtrip(tcp_client(port).await, server, port).await;
+        }
+        ts.stop().await.unwrap();
+        let mut stopped = false;
+        for _ in 0..40 {
+            stopped = TcpStream::connect(("127.0.0.1", port)).await.is_err();
+            if stopped {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(stopped, "still listening after stop");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_tcp_clients_are_dropped() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conn = TcpConn::new(listener).unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&[0u8; 20]).await.unwrap(); // an empty STUN message: it is being served
+        let mut buf = [0u8; 64];
+        assert_eq!(conn.recv_from(&mut buf).await.unwrap().0, 20);
+        assert_eq!(conn.writers.lock().unwrap().len(), 1);
+        tokio::time::sleep(TCP_IDLE + Duration::from_secs(1)).await;
+        assert_eq!(client.read(&mut buf).await.unwrap(), 0, "not closed by the server");
+        assert!(conn.writers.lock().unwrap().is_empty());
     }
 }

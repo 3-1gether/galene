@@ -54,6 +54,9 @@ pub struct App {
     pub home: Option<&'static str>,
     /// The codecs of a group whose description lists none; empty: Galène's.
     pub codecs: fn(&str) -> Vec<String>,
+    /// Whether clients may join the group of this name at all; the others look as if they
+    /// didn't exist. For a group that only holds accounts, or settings for its subgroups.
+    pub joinable: fn(&str) -> bool,
     /// Runs once the configuration is loaded.
     pub init: fn(&Server),
 }
@@ -61,7 +64,15 @@ pub struct App {
 impl Default for App {
     /// Galène alone.
     fn default() -> Self {
-        App { name: "galene", asset: |_| None, routes: axum::Router::new, home: None, codecs: |_| vec![], init: |_| {} }
+        App {
+            name: "galene",
+            asset: |_| None,
+            routes: axum::Router::new,
+            home: None,
+            codecs: |_| vec![],
+            joinable: |_| true,
+            init: |_| {},
+        }
     }
 }
 
@@ -206,6 +217,40 @@ fn parse_udp_range(s: &str) -> Result<UdpRange, String> {
     }
 }
 
+/// `line` with every IP address replaced. Logs are kept and an address may be a person's, so none
+/// is written, whatever an error text of ours or of a dependency carries.
+fn without_addresses(line: &str) -> std::borrow::Cow<'_, str> {
+    let part = |b: u8| b.is_ascii_hexdigit() || b == b'.' || b == b':';
+    let bytes = line.as_bytes();
+    let edge = |i: Option<usize>| !i.and_then(|i| bytes.get(i)).is_some_and(|b| b.is_ascii_alphanumeric() || !b.is_ascii());
+    let (mut out, mut done, mut i) = (String::new(), 0, 0);
+    while i < bytes.len() {
+        if !part(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        // A run of digits, dots and colons: the longest address in it, if any.
+        let end = i + bytes[i..].iter().take_while(|&&b| part(b)).count();
+        let found = (i..end)
+            .flat_map(|a| (a + 2..=end.min(a + 45)).map(move |b| (a, b)))
+            .filter(|&(a, b)| edge(a.checked_sub(1)) && edge(Some(b)) && line[a..b].parse::<std::net::IpAddr>().is_ok())
+            .max_by_key(|&(a, b)| b - a);
+        match found {
+            Some((a, b)) => {
+                out.push_str(&line[done..a]);
+                out.push_str("<address>");
+                (done, i) = (b, b);
+            }
+            None => i = end,
+        }
+    }
+    if done == 0 {
+        return line.into();
+    }
+    out.push_str(&line[done..]);
+    out.into()
+}
+
 /// Prints the helper crates' log lines (TURN, tokens, recording) like Go's log package.
 struct Logger;
 
@@ -216,7 +261,8 @@ impl log::Log for Logger {
     }
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) {
-            eprintln!("{} {}", jiff::ZonedDateTime::now().strftime("%Y/%m/%d %H:%M:%S"), r.args());
+            let line = r.args().to_string();
+            eprintln!("{} {}", jiff::ZonedDateTime::now().strftime("%Y/%m/%d %H:%M:%S"), without_addresses(&line));
         }
     }
     fn flush(&self) {}
@@ -233,6 +279,17 @@ pub fn main(app: App) {
     unsafe {
         libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
     }
+    // The limit on open files, often 1024, raised as far as this process may: a call takes
+    // dozens, and a server out of them can't answer anyone.
+    #[cfg(target_os = "linux")]
+    // SAFETY: getrlimit and setrlimit only read and set this process's own limits.
+    unsafe {
+        let mut limit = std::mem::zeroed::<libc::rlimit>();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < limit.rlim_max {
+            limit.rlim_cur = limit.rlim_max;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
     tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime").block_on(run());
 }
 
@@ -245,7 +302,7 @@ async fn run() {
         Ok(f) => f,
         Err(e) => {
             if !e.is_empty() {
-                eprintln!("{e}");
+                eprintln!("{}", without_addresses(&e));
             }
             eprintln!("{}", USAGE.replace("{name}", app().name));
             std::process::exit(2);
@@ -378,6 +435,21 @@ mod tests {
 
     fn args(s: &str) -> impl Iterator<Item = String> {
         s.split_whitespace().map(String::from).collect::<Vec<_>>().into_iter()
+    }
+
+    #[test]
+    fn no_address_reaches_the_log() {
+        let masked = |s: &str| without_addresses(s).into_owned();
+        assert_eq!(masked("listening on 203.0.113.7:8444"), "listening on <address>:8444");
+        assert_eq!(masked("dial [2001:db8::1]:3478: refused"), "dial [<address>]:3478: refused");
+        assert_eq!(masked("turn:198.51.100.2:1194?transport=tcp"), "turn:<address>:1194?transport=tcp");
+        assert_eq!(masked("from ::ffff:192.0.2.1."), "from <address>.");
+        assert_eq!(masked("192.0.2.1 and fe80::1"), "<address> and <address>");
+        assert_eq!(masked("udp4:192.0.2.9:80"), "udp4:<address>:80");
+        // Not addresses: times, versions, Rust paths, ids.
+        for s in ["at 22:13:05", "version 0.1.1", "std::io::Error in galene::web", "id a1b2c3 port 8444", "héllo: é::é", ""] {
+            assert!(matches!(without_addresses(s), std::borrow::Cow::Borrowed(_)), "{s}");
+        }
     }
 
     #[test]
