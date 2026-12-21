@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "galene"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aes 0.9.4",
  "async-trait",
@@ -1007,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "galene-config"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.23.1",
  "bcrypt",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "galene-diskwriter"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "galene-rtputil",
@@ -1039,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "galene-ice"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1047,6 +1047,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "stun",
  "tokio",
  "turn",
  "webrtc",
@@ -1055,11 +1056,11 @@ dependencies = [
 
 [[package]]
 name = "galene-rtputil"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "galenectl"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.23.1",
  "bcrypt",

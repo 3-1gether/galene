@@ -105,14 +105,17 @@ fn credentials(headers: &HeaderMap) -> Creds {
     creds
 }
 
-/// Password hashing is slow; keep it off the async threads.
-pub async fn check_admin(headers: &HeaderMap, group: &str, user: &str) -> Result<(), Response> {
+/// Password hashing is slow; keep it off the async threads. The sender is read here, in the
+/// request's task: the check it returns may run in another, where [`crate::web::sender`] is unknown.
+pub fn check_admin(headers: &HeaderMap, group: &str, user: &str) -> impl Future<Output = Result<(), Response>> + Send + 'static {
     let creds = credentials(headers);
     let (group, user) = (group.to_owned(), user.to_owned());
     let who = crate::web::sender();
     let check = move || galene_config::throttle::from_sender(who, || is_admin_or_explicit_password(&group, &user, &creds));
-    let ok = tokio::task::spawn_blocking(check).await.unwrap_or(false);
-    if ok { Ok(()) } else { Err(fail_authentication()) }
+    async move {
+        let ok = tokio::task::spawn_blocking(check).await.unwrap_or(false);
+        if ok { Ok(()) } else { Err(fail_authentication()) }
+    }
 }
 
 fn send_json(method: &Method, v: &impl Serialize, etag: Option<&str>) -> Response {

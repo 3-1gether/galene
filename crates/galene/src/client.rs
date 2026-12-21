@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -9,7 +10,6 @@ use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
-use webrtc::peer_connection::RTCSessionDescription;
 
 use crate::config::Creds;
 use crate::group::{self, ChatEntry, Client, Group, JoinError};
@@ -26,6 +26,21 @@ const MAX_UP_STREAMS: usize = 8;
 /// How long a connection may be in no group: one that never joins would hold its place (an open
 /// file) for as long as it liked, and a thousand of them all the server has. Go has no limit.
 const JOIN_WITHIN: Duration = Duration::from_secs(20);
+/// What a client may keep about itself on the server (its join's data and setdata together), as
+/// JSON: Galène's client keeps a raised hand there. Go has no limit.
+const MAX_CLIENT_DATA: usize = 4096;
+/// Labels a request may name, and tracks per label: Galène's client names two labels with two
+/// tracks each. Go has no limit.
+const MAX_REQUESTED: usize = 8;
+/// A client's or a stream's id, a stream's label, and a label or track in a request: Galène's
+/// client sends 32 characters or a word, and the server keeps them, an id in several places. Go
+/// has no limit.
+const MAX_NAME_LEN: usize = 256;
+/// What may wait to be sent to a client, as [`queued_size`] counts it. One further behind is gone,
+/// as one is that can't take a message within half a second: else a client reading slowly, but
+/// not that slowly, would have the server keep all it's sent for as long as it stayed. A join's
+/// burst is far less. Go's queue takes 100 messages, then makes their senders wait.
+const MAX_QUEUED: usize = 4 << 20;
 
 enum Out {
     Text(String),
@@ -36,11 +51,15 @@ enum Action {
     PushConn { g: Arc<Group>, id: String, up: Option<Arc<UpConn>>, tracks: Vec<Arc<UpTrack>>, replace: String },
     RequestConns { target: Arc<dyn Client>, g: Arc<Group>, id: String },
     ConnFailed(String),
-    PushClient { group: String, kind: String, id: String, username: String, permissions: Vec<String>, data: Map<String, Value> },
+    /// A "user" message, counted as waiting (see [`WebClient::queue`]): sent if the client is
+    /// still in `group`.
+    PushClient { group: String, text: String },
     Joined { group: String, kind: String },
     ChangePermissions(String),
     Kick { id: String, username: Option<String>, message: String },
     Stats(tokio::sync::oneshot::Sender<Value>),
+    /// The client can't keep up: its writer gave up, or too much waits for it.
+    Gone,
 }
 
 /// Why a session ended; decides the last message and the close code.
@@ -68,14 +87,36 @@ pub struct WebClient {
     state: Mutex<State>,
     actions: mpsc::UnboundedSender<Action>,
     out: mpsc::UnboundedSender<Out>,
+    /// What waits for the client, in `out` and in `actions` as "user" messages.
+    queued: Arc<AtomicUsize>,
 }
 
 impl WebClient {
-    fn write(&self, m: &Message) {
+    fn text(&self, m: &Message) -> String {
         if *DEBUG && !matches!(m.typ.as_str(), "ice" | "pong" | "ping") {
             log::info!("{} <- {} {} id={} replace={} label={}", self.id, m.typ, m.kind, m.id, m.replace, m.label);
         }
-        let _ = self.out.send(Out::Text(m.to_json()));
+        m.to_json()
+    }
+    /// Counts `text` as waiting for the client, unless that's more than [`MAX_QUEUED`]: then the
+    /// client is gone, its session ends, and nothing more is counted (a message missed would break
+    /// the protocol).
+    fn queue(&self, text: &String) -> bool {
+        let n = queued_size(text);
+        match self.queued.try_update(Relaxed, Relaxed, |q| (q <= MAX_QUEUED).then(|| q + n)) {
+            Ok(q) if q + n <= MAX_QUEUED => true,
+            Ok(_) => {
+                let _ = self.actions.send(Action::Gone);
+                false
+            }
+            Err(_) => false,
+        }
+    }
+    fn write(&self, m: &Message) {
+        let t = self.text(m);
+        if self.queue(&t) {
+            let _ = self.out.send(Out::Text(t));
+        }
     }
     fn has(&self, perm: &str) -> bool {
         self.state.lock().unwrap().permissions.iter().any(|p| p == perm)
@@ -120,14 +161,19 @@ impl Client for WebClient {
         s.permissions = permissions;
     }
     fn push_client(&self, group: &str, kind: &str, id: &str, username: &str, permissions: &[String], data: &Map<String, Value>) {
-        self.action(Action::PushClient {
-            group: group.into(),
+        // As text, counted from now: a session kept busy mustn't have a copy of someone's data
+        // kept for each of their changes.
+        let text = self.text(&Message {
             kind: kind.into(),
             id: id.into(),
-            username: username.into(),
+            username: Some(username.into()),
             permissions: permissions.to_vec(),
-            data: data.clone(),
+            data: Some(data.clone()),
+            ..Message::new("user")
         });
+        if self.queue(&text) {
+            self.action(Action::PushClient { group: group.into(), text });
+        }
     }
     fn push_conn(&self, g: &Arc<Group>, id: &str, up: Option<Arc<UpConn>>, tracks: Vec<Arc<UpTrack>>, replace: &str) {
         self.action(Action::PushConn { g: g.clone(), id: id.into(), up, tracks, replace: replace.into() });
@@ -170,7 +216,7 @@ pub async fn serve(ws: WebSocket, addr: SocketAddr, sender: Option<IpAddr>) {
     let first: Result<Option<Result<WsMessage, axum::Error>>, _> = tokio::time::timeout(Duration::from_secs(15), stream.next()).await;
     let Ok(Some(Ok(WsMessage::Text(text)))) = first else { return };
     let hello: Message = match serde_json::from_str::<Message>(&text) {
-        Ok(m) if m.typ == "handshake" => m,
+        Ok(m) if m.typ == "handshake" && m.id.len() <= MAX_NAME_LEN => m,
         _ => {
             let frame = CloseFrame { code: 1002, reason: "you must handshake first".into() };
             let _ = sink.send(WsMessage::Close(Some(frame))).await;
@@ -181,23 +227,41 @@ pub async fn serve(ws: WebSocket, addr: SocketAddr, sender: Option<IpAddr>) {
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
     let (act_tx, act_rx) = mpsc::unbounded_channel();
-    let client = Arc::new(WebClient { id: hello.id, addr, sender, state: Mutex::default(), actions: act_tx, out: out_tx });
+    let queued = Arc::new(AtomicUsize::new(0));
+    let client = Arc::new(WebClient {
+        id: hello.id,
+        addr,
+        sender,
+        state: Mutex::default(),
+        actions: act_tx.clone(),
+        out: out_tx,
+        queued: queued.clone(),
+    });
     let writer = tokio::spawn(async move {
+        // A client that can't take a message within half a second is gone (as in Go), and one too
+        // far behind; nor may it keep the writer, and what waits for it, when closing.
+        let within = Duration::from_millis(500);
         while let Some(out) = out_rx.recv().await {
             let msg = match out {
-                Out::Text(t) => WsMessage::Text(t.into()),
+                Out::Text(t) => {
+                    if !dequeue(&queued, &t) {
+                        break;
+                    }
+                    WsMessage::Text(t.into())
+                }
                 Out::Close(code, reason) => {
-                    let _ = sink.send(WsMessage::Close(Some(CloseFrame { code, reason: reason.into() }))).await;
+                    let _ = tokio::time::timeout(within, sink.send(WsMessage::Close(Some(CloseFrame { code, reason: reason.into() })))).await;
                     break;
                 }
             };
-            // A client that can't take a message within half a second is gone (as in Go).
-            match tokio::time::timeout(Duration::from_millis(500), sink.send(msg)).await {
+            match tokio::time::timeout(within, sink.send(msg)).await {
                 Ok(Ok(())) => {}
                 _ => break,
             }
         }
-        let _ = sink.close().await;
+        let _ = tokio::time::timeout(within, sink.close()).await;
+        // Its session ends with it, as Go's does when this closes the connection.
+        let _ = act_tx.send(Action::Gone);
     });
 
     let mut session = Session { client: client.clone(), requested: HashMap::new(), up: HashMap::new(), down: HashMap::new() };
@@ -321,19 +385,14 @@ impl Session {
     // ---------- streams ----------
 
     async fn got_offer(&mut self, id: &str, label: &str, sdp: String, replace: &str) -> Result<(), String> {
+        if id.len() > MAX_NAME_LEN || label.len() > MAX_NAME_LEN {
+            return Err("stream id or label too long".into());
+        }
         if self.down.contains_key(id) {
             return Err("adding duplicate connection".into());
         }
-        let answer = if let Some(up) = self.up.get(id) {
-            let pc = up.pc.clone();
-            let renegotiated = async {
-                pc.set_remote_description(RTCSessionDescription::offer(sdp)?).await?;
-                let answer = pc.create_answer(None).await?;
-                let sdp = answer.sdp.clone();
-                pc.set_local_description(answer).await?;
-                Ok::<_, webrtc::error::Error>(sdp)
-            };
-            renegotiated.await.map_err(|e| e.to_string())?
+        let answer = if let Some(up) = self.up.get(id).cloned() {
+            up.renegotiate(sdp).await.map_err(|e| e.to_string())?
         } else {
             let g = self.client.group().ok_or("join a group first")?;
             // Not counting the one this offer replaces.
@@ -628,7 +687,7 @@ impl Session {
         Ok(())
     }
 
-    async fn join(&mut self, m: Message) -> Result<(), End> {
+    async fn join(&mut self, mut m: Message) -> Result<(), End> {
         if m.kind == "leave" {
             match self.client.group() {
                 Some(g) if g.name == m.group => {
@@ -644,12 +703,17 @@ impl Session {
         if self.client.group().is_some() {
             return Err(End::Protocol("cannot join multiple groups".into()));
         }
-        self.client.state.lock().unwrap().data = m.data.clone().unwrap_or_default();
-        let creds = Creds { username: m.username.clone(), password: m.password.clone(), token: m.token.clone(), system: false };
-        // Password hashing may be slow; don't stall the other tasks on this thread.
-        let joined = tokio::task::block_in_place(|| {
-            galene_config::throttle::from_sender(self.client.sender, || group::add_client(&m.group, self.me(), Some(creds)))
-        });
+        let data = m.data.take().unwrap_or_default();
+        let joined = if too_much_data(&data) {
+            Err(JoinError::User("too much data".into()))
+        } else {
+            self.client.state.lock().unwrap().data = data;
+            let creds = Creds { username: m.username.clone(), password: m.password.clone(), token: m.token.clone(), system: false };
+            // Password hashing may be slow; don't stall the other tasks on this thread.
+            tokio::task::block_in_place(|| {
+                galene_config::throttle::from_sender(self.client.sender, || group::add_client(&m.group, self.me(), Some(creds)))
+            })
+        };
         let g = match joined {
             Ok(g) => g,
             Err(e) => {
@@ -937,21 +1001,25 @@ impl Session {
                         Ok(())
                     };
                 }
-                let Some(Value::Object(data)) = m.value else { return {
+                let Some(Value::Object(changes)) = m.value else { return {
                     self.error("Bad value in setdata");
                     Ok(())
                 } };
-                let data = {
-                    let mut s = self.client.state.lock().unwrap();
-                    for (k, v) in data {
-                        if v.is_null() {
-                            s.data.remove(&k);
-                        } else {
-                            s.data.insert(k, v);
-                        }
+                let mut data = self.client.data();
+                for (k, v) in changes {
+                    if v.is_null() {
+                        data.remove(&k);
+                    } else {
+                        data.insert(k, v);
                     }
-                    s.data.clone()
-                };
+                }
+                if too_much_data(&data) {
+                    return {
+                        self.error("too much data");
+                        Ok(())
+                    };
+                }
+                self.client.state.lock().unwrap().data = data.clone();
                 let (id, user, perms) = (self.client.id.clone(), self.client.username(), self.client.permissions());
                 for c in g.get_clients(None) {
                     c.push_client(&g.name, "change", &id, &user, &perms, &data);
@@ -1003,21 +1071,17 @@ impl Session {
                     self.write(&Message { id, ..Message::new("renegotiate") });
                 }
             }
-            Action::PushClient { group, kind, id, username, permissions, data } => {
+            Action::PushClient { group, text } => {
                 if self.client.group().is_some_and(|g| g.name == group) {
-                    self.write(&Message {
-                        kind,
-                        id,
-                        username: Some(username),
-                        permissions,
-                        data: Some(data),
-                        ..Message::new("user")
-                    });
+                    let _ = self.client.out.send(Out::Text(text));
+                } else {
+                    dequeue(&self.client.queued, &text);
                 }
             }
             Action::Joined { group, kind } => self.joined(&group, &kind),
             Action::ChangePermissions(kind) => self.permissions_changed(&kind).await?,
             Action::Kick { id, username, message } => return Err(End::Kick { id, username, message }),
+            Action::Gone => return Err(End::Other("client is too slow".into())),
         }
         Ok(())
     }
@@ -1029,7 +1093,8 @@ impl Session {
             group: name.into(),
             username: Some(self.client.username()),
             permissions: self.client.permissions(),
-            rtc_configuration: Some(crate::server().browser_ice()),
+            // a credential only to a client in a group, not to one leaving it or kicked out
+            rtc_configuration: (kind != "leave").then(|| crate::server().browser_ice(&self.client.username(), &self.client.id)),
             ..Message::new("joined")
         };
         if let Some(g) = &g {
@@ -1056,6 +1121,8 @@ impl Session {
 
     async fn permissions_changed(&mut self, kind: &str) -> Result<(), End> {
         let Some(g) = self.client.group() else { return Err(End::Other("permissions changed in no group".into())) };
+        // Read before taking the client's lock: a join takes the group's lock, then its clients'.
+        let recording = g.description().allow_recording;
         {
             let mut s = self.client.state.lock().unwrap();
             let p = &mut s.permissions;
@@ -1067,7 +1134,7 @@ impl Session {
             match kind {
                 "op" => {
                     add(p, "op");
-                    if g.description().allow_recording {
+                    if recording {
                         add(p, "record");
                     }
                 }
@@ -1085,7 +1152,7 @@ impl Session {
             username: Some(self.client.username()),
             permissions: self.client.permissions(),
             status: Some(g.status(true, None)),
-            rtc_configuration: Some(crate::server().browser_ice()),
+            rtc_configuration: Some(crate::server().browser_ice(&self.client.username(), &self.client.id)),
             ..Message::new("joined")
         });
         if !self.client.has("present") {
@@ -1112,18 +1179,40 @@ fn change_permissions(c: &dyn Client, kind: &str) {
     }
 }
 
+/// Counts `text` as no longer waiting for its client: false if the client is gone.
+fn dequeue(queued: &AtomicUsize, text: &String) -> bool {
+    let n = queued_size(text);
+    queued.try_update(Relaxed, Relaxed, |q| (q <= MAX_QUEUED).then(|| q - n)).is_ok()
+}
+
+/// A message's text as it waits: serde_json leaves the text room to grow, and its place in the
+/// queue and the allocation take some 64 bytes more.
+fn queued_size(text: &String) -> usize {
+    text.capacity() + 64
+}
+
+fn too_much_data(data: &Map<String, Value>) -> bool {
+    serde_json::to_vec(data).map_or(usize::MAX, |v| v.len()) > MAX_CLIENT_DATA
+}
+
+/// The tracks requested of a stream: at most [`MAX_REQUESTED`] short names.
 fn string_array(v: Option<&Value>) -> Option<Vec<String>> {
     match v {
         None | Some(Value::Null) => Some(vec![]),
-        Some(Value::Array(a)) => a.iter().map(|s| s.as_str().map(String::from)).collect(),
+        Some(Value::Array(a)) if a.len() <= MAX_REQUESTED => {
+            a.iter().map(|s| s.as_str().filter(|s| s.len() <= MAX_NAME_LEN).map(String::from)).collect()
+        }
         _ => None,
     }
 }
 
+/// The tracks requested by label: at most [`MAX_REQUESTED`] short labels.
 fn parse_requested(v: Option<&Value>) -> Option<HashMap<String, Vec<String>>> {
     match v {
         None | Some(Value::Null) => Some(HashMap::new()),
-        Some(Value::Object(m)) => m.iter().map(|(k, v)| Some((k.clone(), string_array(Some(v))?))).collect(),
+        Some(Value::Object(m)) if m.len() <= MAX_REQUESTED && m.keys().all(|k| k.len() <= MAX_NAME_LEN) => {
+            m.iter().map(|(k, v)| Some((k.clone(), string_array(Some(v))?))).collect()
+        }
         _ => None,
     }
 }
@@ -1149,6 +1238,265 @@ fn requested_tracks(req: &[String], tracks: &[Arc<UpTrack>]) -> (Vec<Arc<UpTrack
         out.extend(videos.next_back().cloned());
     }
     (out, limit_sid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use webrtc::peer_connection::RTCIceCandidateInit;
+
+    /// An offer with an audio section for each mid.
+    fn offer(mids: std::ops::Range<usize>) -> String {
+        let fingerprint = (16..48).map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":");
+        let bundle = mids.clone().map(|m| m.to_string()).collect::<Vec<_>>().join(" ");
+        let mut sdp = format!("v=0\r\no=- 46 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE {bundle}\r\n");
+        for m in mids {
+            sdp += &format!(
+                "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:abcd\r\na=ice-pwd:abcdefghijklmnopqrstuvwx\r\n\
+                 a=fingerprint:sha-256 {fingerprint}\r\na=setup:actpass\r\na=mid:{m}\r\na=sendonly\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\n"
+            );
+        }
+        sdp
+    }
+
+    /// Offers stream `id`, and returns what the client is told (see [`told_now`]).
+    async fn send_offer(s: &mut Session, told: &mut mpsc::UnboundedReceiver<Out>, id: &str, sdp: String) -> Vec<String> {
+        assert!(s.handle_message(Message { id: id.into(), label: "camera".into(), sdp, ..Message::new("offer") }).await.is_ok());
+        told_now(told)
+    }
+
+    /// What the client has been told: the types of the messages, an error's text, and a failed
+    /// join's kind and text.
+    fn told_now(told: &mut mpsc::UnboundedReceiver<Out>) -> Vec<String> {
+        let mut got = vec![];
+        while let Ok(Out::Text(t)) = told.try_recv() {
+            let m: Message = serde_json::from_str(&t).unwrap();
+            let text = || m.value.as_ref().unwrap().as_str().unwrap().to_owned();
+            match m.typ.as_str() {
+                "ice" => {}
+                "usermessage" => got.push(text()),
+                "joined" => got.extend([m.kind.clone(), text()]),
+                _ => got.push(m.typ),
+            }
+        }
+        got
+    }
+
+    #[tokio::test]
+    async fn streams_and_candidates_have_limits() {
+        let _serial = crate::SERIAL.lock().await;
+        crate::init_test_server(true, &std::env::temp_dir());
+        let (groups, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(groups.path().join("limits.json"), r#"{"users": {"u": {"password": "pw", "permissions": "present"}}}"#).unwrap();
+        crate::config::init(groups.path(), data.path());
+        let (out, mut told) = mpsc::unbounded_channel();
+        let actions = mpsc::unbounded_channel().0;
+        let addr = SocketAddr::from(([127, 0, 0, 1], 9));
+        let client = Arc::new(WebClient { id: "limits".into(), addr, sender: None, state: Mutex::default(), actions, out, queued: Arc::default() });
+        let creds = Creds { username: Some("u".into()), password: "pw".into(), ..Default::default() };
+        let g = group::add_client("limits", client.clone(), Some(creds)).unwrap();
+        client.state.lock().unwrap().group = Some(g);
+        let mut s = Session { client, requested: HashMap::new(), up: HashMap::new(), down: HashMap::new() };
+        let too_many = ["abort", "too many media sections"];
+
+        // Seventeen sections are refused before anything is made of them; sixteen are taken.
+        assert_eq!(send_offer(&mut s, &mut told, "big", offer(0..17)).await, too_many);
+        assert!(!s.up.contains_key("big"));
+        assert!(crate::media::Claim::new("big").is_some(), "the id was never taken");
+        assert_eq!(send_offer(&mut s, &mut told, "big", offer(0..16)).await, ["answer"]);
+        assert_eq!(s.up["big"].pc.get_transceivers().await.len(), 16);
+        // A renegotiation can't add a seventeenth, nor trade them for new ones; the same ones are fine.
+        assert_eq!(send_offer(&mut s, &mut told, "big", offer(0..17)).await, too_many);
+        assert_eq!(send_offer(&mut s, &mut told, "big", offer(16..18)).await, too_many);
+        assert_eq!(s.up["big"].pc.get_transceivers().await.len(), 16);
+        assert_eq!(send_offer(&mut s, &mut told, "big", offer(0..16)).await, ["answer"]);
+        // A voice call's camera, turned on: a stream grows.
+        assert_eq!(send_offer(&mut s, &mut told, "cam", offer(0..1)).await, ["answer"]);
+        assert_eq!(send_offer(&mut s, &mut told, "cam", offer(0..2)).await, ["answer"]);
+        assert_eq!(s.up["cam"].pc.get_transceivers().await.len(), 2);
+        // An offer no bigger than a browser's, first or again, and no candidate in it longer.
+        let too_long = ["abort", "session description too long"];
+        let padded = |sdp: String| sdp + &"a=x\r\n".repeat(1024);
+        assert_eq!(send_offer(&mut s, &mut told, "pad", padded(offer(0..2))).await, too_long);
+        assert!(!s.up.contains_key("pad"));
+        assert_eq!(send_offer(&mut s, &mut told, "cam", padded(offer(0..2))).await, too_long);
+        let candidate_line = format!("a=candidate:{} 1 udp 1 127.0.0.1 9 typ host\r\n", "f".repeat(1024));
+        assert_eq!(send_offer(&mut s, &mut told, "cam", offer(0..2) + &candidate_line).await, too_long);
+        // Audio and video only, first or again: webrtc would answer a data channel too, and
+        // nothing here reads one.
+        let only_av = ["abort", "only audio and video may be published"];
+        let data_channel = |sdp: String| {
+            let (head, tail) = sdp.rsplit_once("m=audio 9 UDP/TLS/RTP/SAVPF 111").unwrap();
+            format!("{head}m=application 9 UDP/DTLS/SCTP webrtc-datachannel{tail}a=sctp-port:5000\r\n")
+        };
+        assert_eq!(send_offer(&mut s, &mut told, "dc", data_channel(offer(0..2))).await, only_av);
+        assert!(!s.up.contains_key("dc"));
+        assert_eq!(send_offer(&mut s, &mut told, "cam", data_channel(offer(0..3))).await, only_av);
+        assert_eq!(s.up["cam"].pc.get_transceivers().await.len(), 2);
+        // Ids and labels no longer than names.
+        let too_long_name = ["abort", "stream id or label too long"];
+        assert_eq!(send_offer(&mut s, &mut told, &"i".repeat(MAX_NAME_LEN + 1), offer(0..1)).await, too_long_name);
+        let labelled = Message { id: "labelled".into(), label: "l".repeat(MAX_NAME_LEN + 1), sdp: offer(0..1), ..Message::new("offer") };
+        assert!(s.handle_message(labelled).await.is_ok());
+        assert_eq!(told_now(&mut told), too_long_name);
+        assert_eq!(s.up.len(), 2);
+        assert_eq!(send_offer(&mut s, &mut told, "cam", offer(0..2)).await, ["answer"]);
+
+        // A subscriber's candidates: as many and as long as a browser's, until its answer.
+        let mut down = DownConn::new(&s.pc_config(), s.up["cam"].clone(), s.sink()).await.unwrap();
+        let candidate = |c: String| RTCIceCandidateInit { candidate: c, ..Default::default() };
+        let host = |port: usize| candidate(format!("candidate:1 1 udp 2130706431 192.0.2.1 {port} typ host"));
+        assert!(down.add_ice_candidate(candidate(format!("candidate:{} 1 udp 1 192.0.2.1 9 typ host", "f".repeat(1024)))).await.is_err());
+        for port in 1..=64 {
+            assert!(down.add_ice_candidate(host(port)).await.is_ok(), "{port}");
+        }
+        assert!(down.add_ice_candidate(host(65)).await.is_err());
+        // Its answer no bigger than a browser's either.
+        assert_eq!(down.got_answer(padded("v=0\r\n".into())).await.unwrap_err().to_string(), too_long[1]);
+        down.close().await;
+        s.leave_group().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_client_keeps_has_limits() {
+        let _serial = crate::SERIAL.lock().await;
+        crate::init_test_server(true, &std::env::temp_dir());
+        let (groups, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(groups.path().join("keeps.json"), r#"{"users": {"u": {"password": "pw", "permissions": "present"}}}"#).unwrap();
+        crate::config::init(groups.path(), data.path());
+        let (out, mut told) = mpsc::unbounded_channel();
+        let actions = mpsc::unbounded_channel().0;
+        let addr = SocketAddr::from(([127, 0, 0, 1], 9));
+        let client = Arc::new(WebClient { id: "keeps".into(), addr, sender: None, state: Mutex::default(), actions, out, queued: Arc::default() });
+        let mut s = Session { client: client.clone(), requested: HashMap::new(), up: HashMap::new(), down: HashMap::new() };
+        // Keys k<i>, each some 9 bytes of JSON.
+        let keys = |r: std::ops::Range<usize>, v: Value| r.map(|i| (format!("k{i}"), v.clone())).collect::<Map<_, _>>();
+
+        // A join's data and setdata are kept to 4 kB of JSON together; anything more is refused.
+        let join = |data| Message {
+            kind: "join".into(),
+            group: "keeps".into(),
+            username: Some("u".into()),
+            password: "pw".into(),
+            data: Some(data),
+            ..Message::new("join")
+        };
+        assert!(s.handle_message(join(keys(0..600, json!(1)))).await.is_ok());
+        assert_eq!(told_now(&mut told), ["fail", "too much data"]);
+        assert!(client.group().is_none() && client.data().is_empty());
+        assert!(s.handle_message(join(keys(0..300, json!(1)))).await.is_ok());
+        assert!(client.group().is_some());
+        let setdata = |changes| Message { kind: "setdata".into(), dest: "keeps".into(), value: Some(Value::Object(changes)), ..Message::new("useraction") };
+        assert!(s.handle_message(setdata(keys(300..600, json!(1)))).await.is_ok());
+        assert_eq!(told_now(&mut told), ["too much data"]);
+        assert_eq!(client.data(), keys(0..300, json!(1)));
+        // Clearing some makes room.
+        let clear_and_add = keys(0..300, Value::Null).into_iter().chain(keys(300..400, json!(1))).collect();
+        assert!(s.handle_message(setdata(clear_and_add)).await.is_ok());
+        assert!(told_now(&mut told).is_empty());
+        assert_eq!(client.data(), keys(300..400, json!(1)));
+
+        // A request names a few short labels, with a few short tracks each, as Galène's client and
+        // 2gether's page do; more is refused as a request of the wrong type is.
+        let request = |r: Value| Message { request: Some(r), ..Message::new("request") };
+        for r in [
+            json!({"": ["audio", "video"], "screenshare": ["video"]}),
+            json!({"screenshare": ["audio", "video"], "": ["audio"]}),
+            json!({"": ["audio", "video-low"]}),
+        ] {
+            assert!(s.handle_message(request(r)).await.is_ok());
+        }
+        let long = "x".repeat(MAX_NAME_LEN + 1);
+        let one = |label: &str, tracks: Value| Value::Object(Map::from_iter([(label.to_owned(), tracks)]));
+        for r in [
+            Value::Object((0..=MAX_REQUESTED).map(|i| (i.to_string(), json!(["audio"]))).collect()),
+            one(&long, json!(["audio"])),
+            one("", json!(vec!["audio"; MAX_REQUESTED + 1])),
+            one("", json!([long])),
+        ] {
+            assert!(matches!(s.handle_message(request(r)).await, Err(End::Other(_))));
+        }
+        assert_eq!(s.requested[""], ["audio", "video-low"]);
+        // So are those of one stream (requestStream).
+        assert!(string_array(Some(&json!(["audio", "video-low"]))).is_some());
+        assert!(string_array(Some(&json!(vec!["audio"; MAX_REQUESTED + 1]))).is_none());
+        s.leave_group().await;
+    }
+
+    /// A join held to max-clients-per-user reads each client's username under the group's lock, for
+    /// as long as a password takes to check: an operator's change of one of them, meanwhile, mustn't
+    /// hold that client's lock while it waits for the group's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn op_during_a_capped_join() {
+        let _serial = crate::SERIAL.lock().await;
+        crate::init_test_server(true, &std::env::temp_dir());
+        let (groups, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        // y's password takes a while to check (a second or so, unoptimised).
+        let slow = serde_json::to_string(&galene_config::Password::pbkdf2("pw", 200_000, 32, 8)).unwrap();
+        let users = format!(r#"{{"x": {{"password": "pw", "permissions": "present"}}, "y": {{"password": {slow}, "permissions": "present"}}}}"#);
+        std::fs::write(groups.path().join("capped.json"), format!(r#"{{"max-clients-per-user": 4, "users": {users}}}"#)).unwrap();
+        crate::config::init(groups.path(), data.path());
+        let web = |id: &str| {
+            let (out, actions) = (mpsc::unbounded_channel().0, mpsc::unbounded_channel().0);
+            let addr = SocketAddr::from(([127, 0, 0, 1], 9));
+            Arc::new(WebClient { id: id.into(), addr, sender: None, state: Mutex::default(), actions, out, queued: Arc::default() })
+        };
+        let creds = |u: &str| Creds { username: Some(u.into()), password: "pw".into(), ..Default::default() };
+        let x = web("x");
+        let g = group::add_client("capped", x.clone(), Some(creds("x"))).unwrap();
+        x.state.lock().unwrap().group = Some(g.clone());
+        let (y, (joined_tx, joined)) = (web("y"), std::sync::mpsc::channel());
+        let yc = y.clone();
+        std::thread::spawn(move || joined_tx.send(group::add_client("capped", yc, Some(creds("y"))).is_ok()));
+        std::thread::sleep(Duration::from_millis(100));
+        // Meanwhile x is made an operator: its session applies it.
+        let ((op_tx, opped), xc) = (std::sync::mpsc::channel(), x.clone());
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let mut s = Session { client: xc, requested: HashMap::new(), up: HashMap::new(), down: HashMap::new() };
+            op_tx.send(rt.block_on(s.handle_action(Action::ChangePermissions("op".into()))).is_ok())
+        });
+        assert_eq!(joined.recv_timeout(Duration::from_secs(20)), Ok(true), "the join");
+        assert_eq!(opped.recv_timeout(Duration::from_secs(5)), Ok(true), "the change");
+        assert!(x.has("op") && g.client_count() == 2);
+        group::del_client(&g, &*y);
+        group::del_client(&g, &*x);
+    }
+
+    #[tokio::test]
+    async fn a_client_too_slow_is_gone() {
+        let (out, mut told) = mpsc::unbounded_channel();
+        let (actions, mut todo) = mpsc::unbounded_channel();
+        let addr = SocketAddr::from(([127, 0, 0, 1], 9));
+        let client = Arc::new(WebClient { id: "slow".into(), addr, sender: None, state: Mutex::default(), actions, out, queued: Arc::default() });
+        let mut s = Session { client: client.clone(), requested: HashMap::new(), up: HashMap::new(), down: HashMap::new() };
+        let queued = || client.queued.load(Relaxed);
+
+        // "user" messages count from when they're pushed; one for a group left is counted out.
+        client.push_client("g", "add", "id", "bob", &[], &Map::new());
+        assert!(queued() > 0);
+        assert!(s.handle_action(todo.try_recv().unwrap()).await.is_ok());
+        assert_eq!(queued(), 0);
+        // A client that takes what it's sent may be sent any amount...
+        let chat = Message { value: Some(json!("x".repeat(64 << 10))), ..Message::new("chat") };
+        for _ in 0..200 {
+            client.write(&chat);
+            let Ok(Out::Text(t)) = told.try_recv() else { panic!("not sent") };
+            assert!(dequeue(&client.queued, &t));
+        }
+        // ...and one that doesn't, a few megabytes: then it's gone, and its session ends.
+        for _ in 0..200 {
+            client.write(&chat);
+        }
+        assert_eq!(std::iter::from_fn(|| told.try_recv().ok()).count(), MAX_QUEUED / queued_size(&chat.to_json()));
+        let Ok(gone) = todo.try_recv() else { panic!("not gone") };
+        assert!(matches!(s.handle_action(gone).await, Err(End::Other(_))));
+        // Nothing more waits for it, and its writer stops at the next message.
+        client.write(&Message::new("pong"));
+        client.push_client("g", "add", "id", "bob", &[], &Map::new());
+        assert!(told.try_recv().is_err() && todo.try_recv().is_err());
+        assert!(!dequeue(&client.queued, &chat.to_json()));
+    }
 }
 
 #[cfg(test)]

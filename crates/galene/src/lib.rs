@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use galene_ice::{Holder, IceServer};
 use serde_json::Value;
 use webrtc::peer_connection::RTCIceServer;
 
@@ -36,8 +37,9 @@ pub struct Server {
     pub insecure: bool,
     pub udp_range: Option<(u16, u16)>,
     pub ice: galene_ice::IceConfig,
-    /// The ICE getters are async; sessions read this snapshot synchronously.
-    ice_cache: Mutex<(Vec<galene_ice::IceServer>, Value)>,
+    /// The ICE getters are async; sessions read this snapshot synchronously. Without the built-in
+    /// TURN server, whose entry each holder gets with a credential of their own.
+    ice_cache: Mutex<(Vec<IceServer>, Value)>,
 }
 
 static SERVER: OnceLock<Server> = OnceLock::new();
@@ -96,7 +98,7 @@ impl Server {
         media::PcConfig {
             codecs,
             ice_servers: self
-                .ice_servers()
+                .ice_servers(Holder::Server)
                 .into_iter()
                 .map(|s| RTCIceServer { urls: s.urls, username: s.username, credential: s.credential })
                 .collect(),
@@ -105,12 +107,25 @@ impl Server {
         }
     }
 
-    pub fn ice_servers(&self) -> Vec<galene_ice::IceServer> {
-        self.ice_cache.lock().unwrap().0.clone()
+    /// The ICE servers for `who`: the built-in TURN server's entry carries a credential of their own.
+    pub fn ice_servers(&self, who: Holder) -> Vec<IceServer> {
+        let mut servers = self.ice_cache.lock().unwrap().0.clone();
+        servers.extend(self.ice.turn_server().credential(who));
+        servers
     }
 
-    pub fn browser_ice(&self) -> Value {
-        self.ice_cache.lock().unwrap().1.clone()
+    /// The RTCConfiguration for the client `id` of the user `username`: the built-in TURN server's
+    /// credential names the user, so that a person's clients share their relays, or the client if
+    /// it has no username.
+    pub fn browser_ice(&self, username: &str, id: &str) -> Value {
+        let who = if username.is_empty() { Holder::Client(id) } else { Holder::User(username) };
+        let mut conf = self.ice_cache.lock().unwrap().1.clone();
+        if let (Some(turn), Some(conf)) = (self.ice.turn_server().credential(who), conf.as_object_mut())
+            && let Value::Array(servers) = conf.entry("iceServers").or_insert(Value::Array(vec![]))
+        {
+            servers.push(turn.to_json());
+        }
+        conf
     }
 
     async fn refresh_ice(&self) {
@@ -254,16 +269,52 @@ fn without_addresses(line: &str) -> std::borrow::Cow<'_, str> {
 /// Prints the helper crates' log lines (TURN, tokens, recording) like Go's log package.
 struct Logger;
 
+/// The turn crate logs an error for each datagram it can't use, which whoever holds a relay can
+/// send by the million: it gets a few lines a minute.
+static TURN_LINES: Mutex<Quota> = Mutex::new(Quota { start: None, lines: 0, dropped: 0 });
+
+/// Lines let through in the minute from `start`, and those dropped since the last one.
+struct Quota {
+    start: Option<std::time::Instant>,
+    lines: u32,
+    dropped: u64,
+}
+
+impl Quota {
+    /// Whether a line may be written at `now`, and if so how many were dropped before it.
+    fn take(&mut self, now: std::time::Instant) -> Option<u64> {
+        if self.start.is_none_or(|start| now.duration_since(start) >= Duration::from_secs(60)) {
+            (self.start, self.lines) = (Some(now), 0);
+        }
+        if self.lines == 10 {
+            self.dropped += 1;
+            return None;
+        }
+        self.lines += 1;
+        Some(std::mem::take(&mut self.dropped))
+    }
+}
+
 impl log::Log for Logger {
     fn enabled(&self, m: &log::Metadata) -> bool {
         let ours = m.target().starts_with("galene") || m.target().starts_with(app().name);
         m.level() <= if ours { log::Level::Info } else { log::Level::Error }
     }
     fn log(&self, r: &log::Record) {
-        if self.enabled(r.metadata()) {
-            let line = r.args().to_string();
-            eprintln!("{} {}", jiff::ZonedDateTime::now().strftime("%Y/%m/%d %H:%M:%S"), without_addresses(&line));
+        if !self.enabled(r.metadata()) {
+            return;
         }
+        let dropped = match r.target().split("::").next() {
+            Some("turn") => TURN_LINES.lock().unwrap().take(std::time::Instant::now()),
+            _ => Some(0),
+        };
+        let Some(dropped) = dropped else { return };
+        let time = jiff::ZonedDateTime::now();
+        let time = time.strftime("%Y/%m/%d %H:%M:%S");
+        if dropped > 0 {
+            eprintln!("{time} TURN: {dropped} more lines not logged");
+        }
+        eprintln!("{time} {}", without_addresses(&r.args().to_string()));
     }
     fn flush(&self) {}
 }
@@ -450,6 +501,60 @@ mod tests {
         for s in ["at 22:13:05", "version 0.1.1", "std::io::Error in galene::web", "id a1b2c3 port 8444", "héllo: é::é", ""] {
             assert!(matches!(without_addresses(s), std::borrow::Cow::Borrowed(_)), "{s}");
         }
+    }
+
+    #[test]
+    fn few_turn_lines() {
+        let mut quota = Quota { start: None, lines: 0, dropped: 0 };
+        let t = std::time::Instant::now();
+        assert!((0..10).all(|_| quota.take(t) == Some(0)));
+        assert!((0..5).all(|_| quota.take(t + Duration::from_secs(59)).is_none()));
+        assert_eq!(quota.take(t + Duration::from_secs(60)), Some(5), "how many were dropped, with the next one");
+        assert_eq!(quota.take(t + Duration::from_secs(60)), Some(0));
+    }
+
+    /// Each client gets the built-in TURN server with a credential of its own, that names its
+    /// user, or itself without one; the server's own connections get another; the file's servers
+    /// come first, as they are.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_client_gets_a_turn_credential_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ice-servers.json"), r#"[{"urls": ["stun:stun.example.org"]}]"#).unwrap();
+        let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let srv = Server {
+            data_dir: dir.path().into(),
+            groups_dir: dir.path().into(),
+            recordings_dir: dir.path().into(),
+            static_dir: None,
+            insecure: true,
+            udp_range: None,
+            ice: galene_ice::IceConfig::new(dir.path(), &format!("127.0.0.1:{port}"), true),
+            ice_cache: Mutex::new((vec![], Value::Null)),
+        };
+        srv.ice.update().await;
+        srv.refresh_ice().await;
+        let stun = serde_json::json!({"credentialType": "password", "urls": ["stun:stun.example.org"]});
+        let tag = |user: &str| user.split_once(':').unwrap().1.to_owned();
+        let turn = |username, id| {
+            let conf = srv.browser_ice(username, id);
+            assert_eq!(conf["iceTransportPolicy"], "relay");
+            let servers = conf["iceServers"].as_array().unwrap().clone();
+            assert_eq!((servers.len(), &servers[0]), (2, &stun));
+            assert_eq!(servers[1]["urls"][0], format!("turn:127.0.0.1:{port}"));
+            tag(servers[1]["username"].as_str().unwrap())
+        };
+        let (alice, again, bob, anonymous) = (turn("alice", "c1"), turn("alice", "c2"), turn("bob", "c1"), turn("", "c1"));
+        assert_eq!(alice, again, "the user's, whichever client");
+        assert!(alice != bob && alice != anonymous && bob != anonymous);
+        assert_ne!(turn("", "c1"), turn("", "c2"), "a client's own, without a username");
+        let own = srv.pc_config(vec![]).ice_servers;
+        assert_eq!(own.len(), 2);
+        assert_eq!(own[0].urls, ["stun:stun.example.org"]);
+        assert!(![&alice, &bob, &anonymous].contains(&&tag(&own[1].username)), "the server's own");
+        let whip = srv.ice_servers(Holder::Client("w1"));
+        assert_eq!(tag(&whip[1].username), turn("", "w1"));
+        srv.ice.turn_server().stop().await.unwrap();
+        assert_eq!(srv.browser_ice("alice", "c1")["iceServers"].as_array().unwrap().len(), 1, "stopped: none");
     }
 
     #[test]

@@ -15,7 +15,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde_json::{Map, Value};
 use rtc::sdp::SessionDescription;
 
-use galene_ice::IceServer;
+use galene_ice::{Holder, IceServer};
 
 use crate::config::Creds;
 use crate::group::{self, Client, Group, JoinError};
@@ -136,9 +136,10 @@ pub fn format_ice_server(server: &IceServer, u: &str) -> String {
     }
 }
 
-/// `Link` headers advertising our ICE servers (whipICEServers in Go).
-fn ice_links(res: &mut Response) {
-    for s in server().ice_servers() {
+/// `Link` headers advertising our ICE servers (whipICEServers in Go), with a credential of the
+/// built-in TURN server for the session `id`.
+fn ice_links(res: &mut Response, id: &str) {
+    for s in server().ice_servers(Holder::Client(id)) {
         for u in &s.urls {
             let v = format_ice_server(&s, u);
             if let Ok(v) = HeaderValue::from_str(&v)
@@ -279,7 +280,7 @@ async fn endpoint_inner(name: &str, req: Request) -> Response {
         answer,
     )
         .into_response();
-    ice_links(&mut res);
+    ice_links(&mut res, &id);
     res
 }
 

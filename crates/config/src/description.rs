@@ -189,6 +189,11 @@ pub struct Description {
     /// The maximum number of simultaneous clients; unlimited if 0.
     #[serde(rename = "max-clients", skip_serializing_if = "is_zero")]
     pub max_clients: i64,
+    /// The maximum number of simultaneous clients with the same non-empty
+    /// username, operators excepted (as for `max-clients`), counted in the
+    /// group and its auto-subgroups together; unlimited if 0.  Not in Galène.
+    #[serde(rename = "max-clients-per-user", skip_serializing_if = "is_zero")]
+    pub max_clients_per_user: i64,
     /// The time, in seconds, for which history entries are kept.
     #[serde(rename = "max-history-age", skip_serializing_if = "is_zero")]
     pub max_history_age: i64,
@@ -526,6 +531,19 @@ mod tests {
         assert_eq!(
             dd,
             r#"{"max-history-age":10,"auto-subgroups":true,"users":{"james":{"password":"secret2","permissions":"message"},"jch":{"password":"topsecret","permissions":"op"},"john":{"password":"secret","permissions":"present"},"peter":{"password":"secret4"}},"wildcard-user":{"password":{"type":"wildcard"},"permissions":"message"}}"#
+        );
+    }
+
+    #[test]
+    fn max_clients_per_user() {
+        let j = r#"{"max-clients":6,"max-clients-per-user":4,"auto-subgroups":true}"#;
+        let d: Description = serde_json::from_str(j).unwrap();
+        assert_eq!((d.max_clients, d.max_clients_per_user), (6, 4));
+        assert_eq!(serde_json::to_string(&d).unwrap(), j);
+        let unlimited = Description { max_clients_per_user: 0, ..d };
+        assert_eq!(
+            serde_json::to_string(&unlimited).unwrap(),
+            r#"{"max-clients":6,"auto-subgroups":true}"#
         );
     }
 

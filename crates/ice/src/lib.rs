@@ -4,7 +4,9 @@
 //! [`IceConfig`] reads `ice-servers.json` from the data directory,
 //! re-reading it when the cached configuration is older than two minutes
 //! (in the background) or five minutes (synchronously), and starts or
-//! stops the built-in [`TurnServer`] accordingly.
+//! stops the built-in [`TurnServer`] accordingly.  The built-in server's
+//! entry is not part of it: each holder gets one with a credential of
+//! their own from [`TurnServer::credential`].
 
 mod relaytest;
 mod turnserver;
@@ -20,7 +22,7 @@ use ring::hmac;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-pub use turnserver::TurnServer;
+pub use turnserver::{Holder, TurnServer};
 
 /// The type of an ICE server's credential.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,6 +55,13 @@ pub struct IceServer {
     pub credential: String,
     /// How to interpret `credential`.
     pub credential_type: CredentialType,
+}
+
+impl IceServer {
+    /// The entry of a browser's `RTCConfiguration`, as Galène serialises it.
+    pub fn to_json(&self) -> Value {
+        Server::from(self.clone()).to_json()
+    }
 }
 
 /// An entry of `ice-servers.json` (Galène's `ice.Server`).
@@ -146,13 +155,17 @@ fn get_server(server: FileServer) -> Result<Server, &'static str> {
                 format!("{ts}:{}", s.username)
             };
             let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, cred.as_bytes());
-            let mac = hmac::sign(&key, username.as_bytes());
-            s.credential = Some(Value::String(STANDARD.encode(mac.as_ref())));
+            s.credential = Some(Value::String(rest_password(&key, &username)));
             s.username = username;
         }
         _ => return Err("unsupported credential type"),
     }
     Ok(s)
+}
+
+/// The TURN REST API's password for `username`: base64 of its HMAC-SHA1 with the shared secret.
+fn rest_password(secret: &hmac::Key, username: &str) -> String {
+    STANDARD.encode(hmac::sign(secret, username.as_bytes()).as_ref())
 }
 
 /// Reads the ICE servers file.  The boolean is false if the file doesn't
@@ -181,6 +194,7 @@ fn read_servers(filename: &Path) -> (Vec<Server>, bool) {
     (servers, true)
 }
 
+/// The servers from the file.
 struct Configuration {
     servers: Vec<Server>,
     timestamp: Instant,
@@ -193,8 +207,9 @@ struct Inner {
     conf: Mutex<Option<Arc<Configuration>>>,
 }
 
-/// The ICE configuration: servers from `ice-servers.json` followed by the
-/// built-in TURN server, if running.  Cheap to clone.
+/// The ICE configuration: servers from `ice-servers.json`, to be followed
+/// by the built-in TURN server's entry for each holder, if it runs.  Cheap
+/// to clone.
 #[derive(Clone)]
 pub struct IceConfig(Arc<Inner>);
 
@@ -227,18 +242,10 @@ impl IceConfig {
 
     async fn reload(&self) -> Arc<Configuration> {
         let now = Instant::now();
-        let (mut servers, found) = read_servers(&self.0.filename);
+        let (servers, found) = read_servers(&self.0.filename);
         if let Err(e) = self.0.turn.start_stop(!found).await {
             log::warn!("TURN: {e}");
         }
-        servers.extend(
-            self.0
-                .turn
-                .ice_servers()
-                .await
-                .into_iter()
-                .map(Server::from),
-        );
         let conf = Arc::new(Configuration {
             servers,
             timestamp: now,
@@ -260,7 +267,9 @@ impl IceConfig {
         }
     }
 
-    /// The `RTCConfiguration` sent to browsers, serialised as Galène does.
+    /// The `RTCConfiguration` sent to browsers, serialised as Galène does,
+    /// but without the built-in TURN server: each client gets its own entry
+    /// of it ([`TurnServer::credential`]), appended to `iceServers`.
     pub async fn browser_configuration(&self) -> Value {
         let conf = self.configuration().await;
         let mut m = Map::new();
@@ -274,8 +283,10 @@ impl IceConfig {
         Value::Object(m)
     }
 
-    /// The ICE servers for the server's own peer connections.  Entries
-    /// whose credential is not a string (e.g. OAuth objects) are omitted.
+    /// The ICE servers from the file, for the server's own peer connections
+    /// and WHIP, to be followed by the built-in TURN server's entry for each
+    /// holder ([`TurnServer::credential`]).  Entries whose credential is not
+    /// a string (e.g. OAuth objects) are omitted.
     pub async fn servers(&self) -> Vec<IceServer> {
         let conf = self.configuration().await;
         conf.servers

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Instant, SystemTime};
 
 use serde::Serialize;
@@ -67,6 +67,27 @@ pub struct ChatEntry {
 }
 
 const MAX_CHAT_HISTORY: usize = 50;
+/// Fifty lines of chat take a few kilobytes of memory. Go keeps fifty messages however long, for
+/// hours after a group empties: of a megabyte each, fifty megabytes a group.
+const MAX_CHAT_HISTORY_BYTES: usize = 64 * 1024;
+
+/// Roughly the memory a chat entry takes, as counted for [`MAX_CHAT_HISTORY_BYTES`].
+fn entry_size(e: &ChatEntry) -> usize {
+    // A JSON value takes its text and some 64 bytes: serde_json's Value is 32, and an array's
+    // spare room, a map's node or an allocation's overhead about as much again. So an array of
+    // zeros counts 64 bytes a zero, where its JSON has two.
+    fn value_size(v: &Value) -> usize {
+        2 * size_of::<Value>()
+            + match v {
+                Value::String(s) => s.len(),
+                Value::Array(a) => a.iter().map(value_size).sum(),
+                Value::Object(o) => o.iter().map(|(k, v)| 2 * size_of::<Value>() + k.len() + value_size(v)).sum(),
+                _ => 0,
+            }
+    }
+    let text = [&e.id, &e.source, &e.kind].into_iter().chain(&e.user).map(String::len).sum::<usize>();
+    size_of::<ChatEntry>() + text + e.value.as_ref().map_or(0, value_size)
+}
 
 pub struct Group {
     pub name: String,
@@ -157,7 +178,7 @@ impl Group {
     }
 
     fn may_expire(&self) -> bool {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         !inner.description.public
             && inner.clients.is_empty()
             && inner.timestamp.elapsed() > inner.description.max_history_age()
@@ -173,11 +194,16 @@ impl Group {
     }
 
     pub fn add_to_chat_history(&self, entry: ChatEntry) {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.history.len() >= MAX_CHAT_HISTORY {
-            inner.history.remove(0);
+        // One too big to keep doesn't push out the others either.
+        if entry_size(&entry) > MAX_CHAT_HISTORY_BYTES {
+            return;
         }
+        let mut inner = self.inner.lock().unwrap();
         inner.history.push(entry);
+        let mut total: usize = inner.history.iter().map(entry_size).sum();
+        while inner.history.len() > MAX_CHAT_HISTORY || total > MAX_CHAT_HISTORY_BYTES {
+            total -= entry_size(&inner.history.remove(0));
+        }
     }
 
     pub fn chat_history(&self) -> Vec<ChatEntry> {
@@ -267,7 +293,8 @@ pub fn add(name: &str, desc: Option<Arc<Desc>>) -> Result<Arc<Group>, JoinError>
                 g
             }
         };
-        let mut inner = g.inner.lock().unwrap();
+        // A group's poisoned lock mustn't poison GROUPS too, and so every join.
+        let mut inner = g.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let mut notify = false;
         if let Some(d) = desc {
             if !Arc::ptr_eq(&d, &inner.description) && *d != *inner.description {
@@ -326,7 +353,7 @@ pub fn all() -> Vec<Arc<Group>> {
 
 fn delete(name: &str) -> bool {
     let mut groups = GROUPS.lock().unwrap();
-    let empty = groups.get(name).is_some_and(|g| g.inner.lock().unwrap().clients.is_empty());
+    let empty = groups.get(name).is_some_and(|g| g.inner.lock().unwrap_or_else(PoisonError::into_inner).clients.is_empty());
     if empty {
         groups.remove(name);
     }
@@ -349,7 +376,23 @@ pub fn add_client(name: &str, c: Arc<dyn Client>, creds: Option<Creds>) -> Resul
     r
 }
 
+/// Joins held to `max-clients-per-user` go one at a time, so that a count across groups holds.
+static PER_USER_JOINS: Mutex<()> = Mutex::new(());
+
 fn join(g: Arc<Group>, c: Arc<dyn Client>, creds: Option<Creds>) -> Result<Arc<Group>, JoinError> {
+    // A user's clients count in all the groups of a description file: a group and its
+    // auto-subgroups, which its users may open as they like.
+    let desc = g.description();
+    // A panic elsewhere, that poisoned a lock, mustn't stop the joins to every other group.
+    let serial = (desc.max_clients_per_user > 0).then(|| PER_USER_JOINS.lock().unwrap_or_else(PoisonError::into_inner));
+    fn peek(o: &Group) -> std::sync::MutexGuard<'_, Inner> {
+        o.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    let family: Vec<_> = if serial.is_some() {
+        all().into_iter().filter(|o| !Arc::ptr_eq(o, &g) && peek(o).description.file_name == desc.file_name).collect()
+    } else {
+        vec![]
+    };
     let (me, others) = {
         let mut inner = g.inner.lock().unwrap();
         if let Some(creds) = creds {
@@ -375,6 +418,14 @@ fn join(g: Arc<Group>, c: Arc<dyn Client>, creds: Option<Creds>) -> Result<Arc<G
                 let max = inner.description.max_clients;
                 if max > 0 && inner.clients.len() as i64 >= max {
                     return Err(JoinError::User("too many users".into()));
+                }
+                // Each client may hold connections and their ports: one user mustn't take them all.
+                let (per_user, username) = (inner.description.max_clients_per_user, c.username());
+                let theirs = |clients: &[Arc<dyn Client>]| clients.iter().filter(|cc| cc.username() == username).count();
+                // Copied first, as get_clients does: another group's lock isn't held while counting.
+                let elsewhere = || family.iter().map(|o| peek(o).clients.clone()).map(|cs| theirs(&cs)).sum::<usize>();
+                if per_user > 0 && !username.is_empty() && (theirs(&inner.clients) + elsewhere()) as i64 >= per_user {
+                    return Err(JoinError::User("too many connections".into()));
                 }
             }
         }
@@ -496,7 +547,7 @@ pub fn shutdown(message: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_group_name;
+    use super::*;
 
     #[test]
     fn group_names() {
@@ -506,6 +557,105 @@ mod tests {
         for bad in ["", "/a", "a/", ".a", "a/../b", "a/./b", "a//b", "a\\b"] {
             assert!(!valid_group_name(bad), "{bad}");
         }
+    }
+
+    /// A client that keeps only the username it joined with.
+    struct Named(String, Mutex<String>);
+
+    impl Client for Named {
+        fn id(&self) -> String {
+            self.0.clone()
+        }
+        fn username(&self) -> String {
+            self.1.lock().unwrap().clone()
+        }
+        fn permissions(&self) -> Vec<String> {
+            vec![]
+        }
+        fn data(&self) -> Map<String, Value> {
+            Map::new()
+        }
+        fn init(&self, username: String, _: Vec<String>) {
+            *self.1.lock().unwrap() = username;
+        }
+        fn push_client(&self, _: &str, _: &str, _: &str, _: &str, _: &[String], _: &Map<String, Value>) {}
+        fn push_conn(&self, _: &Arc<Group>, _: &str, _: Option<Arc<UpConn>>, _: Vec<Arc<UpTrack>>, _: &str) {}
+        fn request_conns(&self, _: Arc<dyn Client>, _: &Arc<Group>, _: &str) {}
+        fn joined(&self, _: &str, _: &str) {}
+        fn kick(&self, _: &str, _: Option<&str>, _: &str) {}
+    }
+
+    #[tokio::test]
+    async fn max_clients_per_user() {
+        let _serial = crate::SERIAL.lock().await;
+        let (groups, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let users = r#""users": {"u": {"password": "pw", "permissions": "present"},
+            "v": {"password": "pw", "permissions": "present"}, "o": {"password": "pw", "permissions": "op"}},
+            "wildcard-user": {"password": {"type": "wildcard"}, "permissions": "present"}"#;
+        let desc = |more: &str| format!(r#"{{"max-clients-per-user": 2, {more}{users}}}"#);
+        std::fs::write(groups.path().join("rooms.json"), desc(r#""auto-subgroups": true, "#)).unwrap();
+        std::fs::write(groups.path().join("other.json"), desc("")).unwrap();
+        crate::config::init(groups.path(), data.path());
+        let join = |group: &str, id: &str, username: &str| {
+            let c: Arc<dyn Client> = Arc::new(Named(id.into(), Mutex::default()));
+            let creds = Creds { username: Some(username.into()), password: "pw".into(), ..Default::default() };
+            add_client(group, c.clone(), Some(creds)).map(|g| (g, c))
+        };
+        let refused = |r: Result<_, _>| matches!(r, Err(JoinError::User(m)) if m == "too many connections");
+        // A user's clients count in a group and its subgroups together, and in no other group.
+        let u1 = join("rooms/a", "c1", "u").unwrap();
+        let mut joined = vec![join("rooms/b", "c2", "u").unwrap()];
+        assert!(refused(join("rooms/c", "c3", "u")));
+        assert!(refused(join("rooms/a", "c3", "u")));
+        joined.extend([join("other", "c3", "u").unwrap(), join("other", "c4", "u").unwrap()]);
+        // Other users, clients without a username and operators aren't held to it.
+        for (id, username) in [("c5", "v"), ("c6", ""), ("c7", ""), ("c8", ""), ("c9", "o"), ("c10", "o"), ("c11", "o")] {
+            joined.push(join("rooms/c", id, username).unwrap());
+        }
+        // One that leaves makes room.
+        del_client(&u1.0, &*u1.1);
+        joined.push(join("rooms/c", "c12", "u").unwrap());
+        // A panic that poisoned another group's lock, and the joins' own, stops no other join, nor
+        // the refresh or removal of that group.
+        let p = add("rooms/p", None).unwrap();
+        let q = p.clone();
+        let _ = std::thread::spawn(move || {
+            let _locks = (p.inner.lock().unwrap(), PER_USER_JOINS.lock().unwrap());
+            panic!("poisoning both locks, as a bug would");
+        })
+        .join();
+        joined.push(join("rooms/c", "c13", "v").unwrap());
+        assert!(refused(join("rooms/c", "c14", "v")));
+        assert!(add("rooms/p", None).is_ok() && !q.may_expire() && delete("rooms/p"));
+        for (g, c) in &joined {
+            del_client(g, &**c);
+        }
+        assert!(joined.iter().all(|(g, _)| g.client_count() == 0));
+    }
+
+    #[test]
+    fn chat_history_has_limits() {
+        let g = Group::new("chat", Arc::default());
+        let say = |value: Value| {
+            let time = SystemTime::now();
+            g.add_to_chat_history(ChatEntry { id: "i".into(), source: "s".into(), user: None, time, kind: String::new(), value: Some(value) });
+        };
+        let said = || g.chat_history().into_iter().map(|e| e.value.unwrap()).collect::<Vec<_>>();
+        // The last fifty, as in Go...
+        (0..60).for_each(|i| say(json!(i.to_string())));
+        assert_eq!(said(), (10..60).map(|i| json!(i.to_string())).collect::<Vec<_>>());
+        // ...in no more than 64 kB: a long one pushes out those before it; one too long isn't kept.
+        let y = || json!("y".repeat(40_000));
+        say(json!("x".repeat(40_000)));
+        say(y());
+        assert_eq!(said(), [y()]);
+        say(json!("z".repeat(70_000)));
+        assert_eq!(said(), [y()]);
+        // Kilobytes of memory, not of JSON: 30,000 zeros are 60 kB as JSON, a megabyte in memory.
+        say(json!(vec![0; 30_000]));
+        assert_eq!(said(), [y()]);
+        say(json!(vec![0; 300]));
+        assert_eq!(said(), [y(), json!(vec![0; 300])]);
     }
 }
 

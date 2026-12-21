@@ -47,6 +47,19 @@ pub const MIN_BITRATE: u64 = LOW_BITRATE * 2;
 pub const MAX_BITRATE: u64 = 1024 * 1024 * 1024;
 const REPORT_TIMEOUT: Duration = Duration::from_secs(30);
 const KEYFRAME_INTERVAL: Duration = Duration::from_millis(300);
+/// Media sections a published stream may have; a camera has two. webrtc keeps a transceiver
+/// (some 12 kB) for each, so without a limit one offer could take tens of megabytes. Go has none.
+const MAX_SECTIONS: usize = 16;
+/// A browser's ICE candidate is a line of a hundred bytes or so, one of a handful. rtc keeps up to
+/// 256 a connection however long they are, and a connection waiting for its answer keeps all that
+/// come: without limits, whatever a client sends. Go has none.
+const MAX_CANDIDATE_LEN: usize = 1024;
+const MAX_PENDING_CANDIDATES: usize = 64;
+/// A browser's offer or answer for a camera is some 5 kB in 160 lines, none near a kilobyte.
+/// webrtc keeps what it parses of one for the connection's life, some twenty times the text when
+/// lines are short, and the candidates in it among its 256. Go has none.
+const MAX_SDP_LEN: usize = 32 * 1024;
+const MAX_SDP_LINES: usize = 1024;
 
 static NEXT_SSRC: AtomicU32 = AtomicU32::new(0x6761_0000);
 
@@ -358,6 +371,57 @@ fn mux_release(mux_port: Option<u16>) {
     if let (Some(mux), Some(port)) = (crate::udpmux::get(), mux_port) {
         mux.unregister(port);
     }
+}
+
+/// Refuses an offer or answer bigger than a browser's (see [`MAX_SDP_LEN`]), before webrtc
+/// parses it; no line may be longer than a candidate.
+fn check_sdp(sdp: &str) -> Result<()> {
+    if sdp.len() > MAX_SDP_LEN
+        || sdp.lines().count() > MAX_SDP_LINES
+        || sdp.lines().any(|l| l.len() > MAX_CANDIDATE_LEN)
+    {
+        return Err(Error::Other("session description too long".into()));
+    }
+    Ok(())
+}
+
+/// Refuses an offer bigger than a browser's, one with a section other than audio or video, or one
+/// that would leave a stream with more than [`MAX_SECTIONS`] media sections, before anything is
+/// made of it: webrtc creates a transceiver for each section whose mid it hasn't seen, and keeps
+/// them all. `mids`: those of the stream's `have` transceivers.
+fn check_offer(have: usize, mids: &[String], offer: &str) -> Result<()> {
+    check_sdp(offer)?;
+    // Each section's mid, the first as webrtc reads it; one without counts as new.
+    let mut sections: Vec<Option<&str>> = vec![];
+    for line in offer.lines().map(str::trim) {
+        if let Some(media) = line.strip_prefix("m=") {
+            // webrtc would answer data channels too (m=application), and keep up to 256 messages
+            // on each channel nobody reads, which here is every one.
+            if !matches!(media.split_whitespace().next(), Some("audio" | "video")) {
+                return Err(Error::Other("only audio and video may be published".into()));
+            }
+            sections.push(None);
+        } else if let (Some(mid), Some(last)) = (line.strip_prefix("a=mid:"), sections.last_mut())
+            && last.is_none()
+        {
+            *last = Some(mid);
+        }
+    }
+    let new = sections.iter().filter(|m| !m.is_some_and(|m| mids.iter().any(|h| h == m))).count();
+    if have + new > MAX_SECTIONS {
+        return Err(Error::Other("too many media sections".into()));
+    }
+    Ok(())
+}
+
+/// Refuses a candidate longer than a browser's, or one more than a connection waiting for its
+/// answer keeps (it has `pending`).
+fn check_candidate(c: &RTCIceCandidateInit, pending: usize) -> Result<()> {
+    let len = c.candidate.len() + [&c.sdp_mid, &c.username_fragment, &c.url].into_iter().flatten().map(String::len).sum::<usize>();
+    if len > MAX_CANDIDATE_LEN || pending >= MAX_PENDING_CANDIDATES {
+        return Err(Error::Other("ICE candidate refused".into()));
+    }
+    Ok(())
 }
 
 /// `up`: a publisher's connection (with where to note its receiver reports), which also reports
@@ -755,9 +819,11 @@ impl UpConn {
 
     pub async fn add_ice_candidate(&self, candidate: RTCIceCandidateInit) -> Result<()> {
         if let Some(pending) = self.pending_ice.lock().unwrap().as_mut() {
+            check_candidate(&candidate, pending.len())?;
             pending.push(candidate);
             return Ok(());
         }
+        check_candidate(&candidate, 0)?;
         self.pc.add_ice_candidate(candidate).await
     }
 
@@ -777,6 +843,12 @@ impl UpConn {
 
     /// Re-answers a new offer on the same connection (renegotiation, ICE restart).
     pub async fn renegotiate(&self, offer: String) -> Result<String> {
+        let transceivers = self.pc.get_transceivers().await;
+        let mut mids = vec![];
+        for t in &transceivers {
+            mids.extend(t.mid().await?);
+        }
+        check_offer(transceivers.len(), &mids, &offer)?;
         self.pc.set_remote_description(RTCSessionDescription::offer(offer)?).await?;
         let answer = self.pc.create_answer(None).await?;
         let sdp = answer.sdp.clone();
@@ -823,6 +895,7 @@ pub async fn new_up_conn(
     sink: EventSink,
     on_push: OnPush,
 ) -> Result<(Arc<UpConn>, String)> {
+    check_offer(0, &[], &offer)?;
     let claim = Claim::new(id).ok_or_else(|| Error::Other("this stream id is someone else's".into()))?;
     let slot = Arc::new(Mutex::new(Weak::new()));
     let (gathered_tx, gathered) = tokio::sync::watch::channel(false);
@@ -1152,6 +1225,7 @@ impl DownConn {
     }
 
     pub async fn got_answer(&mut self, sdp: String) -> Result<()> {
+        check_sdp(&sdp)?;
         self.pc.set_remote_description(RTCSessionDescription::answer(sdp)?).await?;
         self.have_local_offer = false;
         for c in self.pending_ice.take().unwrap_or_default() {
@@ -1161,6 +1235,7 @@ impl DownConn {
     }
 
     pub async fn add_ice_candidate(&mut self, candidate: RTCIceCandidateInit) -> Result<()> {
+        check_candidate(&candidate, self.pending_ice.as_ref().map_or(0, Vec::len))?;
         if let Some(pending) = self.pending_ice.as_mut() {
             pending.push(candidate);
             return Ok(());
@@ -1434,6 +1509,46 @@ mod tests {
         // Loss still does: 20 % lost takes a tenth off.
         screen.update_rate(51);
         assert_eq!(screen.get_max_bitrate().0, 512_000 * (512 - 51) / 512);
+    }
+
+    #[test]
+    fn sections_count_as_webrtc_reads_them() {
+        let mids = ["0".to_string()];
+        let fits = |offer: &str| check_offer(MAX_SECTIONS, &mids, offer).is_ok();
+        // A stream as full as can be: its sections may come again, a new one may not.
+        assert!(fits("v=0\r\nm=audio 9 x 0\r\na=mid:0\r\n"));
+        assert!(!fits("v=0\r\nm=audio 9 x 0\r\na=mid:1\r\n"));
+        // webrtc reads a section's first mid; one without is new, and so is a line new_up_conn counts.
+        assert!(!fits("v=0\r\nm=audio 9 x 0\r\na=mid:1\r\na=mid:0\r\n"));
+        assert!(!fits("v=0\r\nm=audio 9 x 0\r\n"));
+        assert!(!fits("v=0\r\n m=audio 9 x 0\r\n"));
+    }
+
+    #[test]
+    fn only_audio_and_video_sections() {
+        let ok = |offer: &str| check_offer(0, &[], offer).is_ok();
+        assert!(ok("v=0\r\nm=audio 9 x 0\r\na=mid:0\r\nm=video 0 x 96\r\na=mid:1\r\n"));
+        // A data channel, as webrtc would read it: after a bare \r, or with more spaces.
+        for application in ["m=application 9 UDP/DTLS/SCTP webrtc-datachannel", "\rm=application 9 x y", "m=  application 9 x y"] {
+            assert!(!ok(&format!("v=0\r\nm=audio 9 x 0\r\na=mid:0\r\n{application}\r\na=mid:1\r\n")), "{application:?}");
+        }
+        for other in ["m=text 9 x 0", "m=Audio 9 x 0", "m=", "m=audiovideo 9 x 0"] {
+            assert!(!ok(&format!("v=0\r\n{other}\r\n")), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn sdp_no_bigger_than_a_browsers() {
+        let fits = |sdp: String| check_sdp(&sdp).is_ok();
+        // As many lines as can be, split at \n as webrtc does: a bare \r joins lines into a long one.
+        assert!(fits("a=x\r\n".repeat(MAX_SDP_LINES)));
+        assert!(!fits("a=x\r\n".repeat(MAX_SDP_LINES) + "a=x"));
+        assert!(!fits("a=x\r".repeat(MAX_SDP_LINES)));
+        // As long as can be, no line longer than a candidate.
+        let line = format!("a=candidate:{}\r\n", "f".repeat(MAX_CANDIDATE_LEN - 12));
+        assert!(fits(line.repeat(MAX_SDP_LEN / line.len())));
+        assert!(!fits(line.repeat(MAX_SDP_LEN / line.len() + 1)));
+        assert!(!fits(line.replace("candidate:", "candidate:f")));
     }
 
     #[test]

@@ -13,7 +13,7 @@ use webrtc::peer_connection::{
     SettingEngineBuilder,
 };
 
-use crate::{CredentialType, IceConfig};
+use crate::{CredentialType, Holder, IceConfig};
 
 struct Handler {
     candidates: mpsc::UnboundedSender<RTCIceCandidateInit>,
@@ -56,9 +56,9 @@ impl IceConfig {
     /// message over a data channel.  Returns the one-way delay, or an
     /// error of kind [`io::ErrorKind::TimedOut`] after `timeout`.
     pub async fn relay_test(&self, timeout: Duration) -> io::Result<Duration> {
-        let servers: Vec<RTCIceServer> = self
-            .servers()
-            .await
+        let mut servers = self.servers().await;
+        servers.extend(self.turn_server().credential(Holder::Server));
+        let servers: Vec<RTCIceServer> = servers
             .into_iter()
             .filter(|s| s.credential_type == CredentialType::Password)
             .map(|s| RTCIceServer {

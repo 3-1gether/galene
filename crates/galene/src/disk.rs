@@ -89,16 +89,17 @@ impl Client for DiskClient {
                 fmtp: t.codec.sdp_fmtp_line.clone(),
             })
             .collect();
+        // Told from a task of its own: a WHIP client calls this under its lock, which a join takes
+        // under the group's, as wall_ops does.
+        let warn = |warnings: Vec<String>| {
+            let g = g.clone();
+            tokio::spawn(async move { warnings.iter().for_each(|w| g.wall_ops(w)) });
+        };
         let rec = match self.recorder.open(&g.name, &up.username, specs) {
             Ok(r) => r,
-            Err(e) => {
-                g.wall_ops(&format!("Write to disk: {e}"));
-                return;
-            }
+            Err(e) => return warn(vec![format!("Write to disk: {e}")]),
         };
-        for w in rec.warnings() {
-            g.wall_ops(w);
-        }
+        warn(rec.warnings().to_vec());
         let (stop, stopped) = oneshot::channel();
         conns.insert(up.id.clone(), stop);
         tokio::spawn(record(rec, chosen, stopped, g.clone()));
