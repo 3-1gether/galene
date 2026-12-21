@@ -5,6 +5,13 @@ galene-diskwriter, galenectl), newest first. They are released together, with on
 
 ## Unreleased
 
+## 0.5.0 (2026-12-21)
+
+Breaking only through the public fields that hold a parking_lot lock.
+
+- parking_lot 0.13 (was 0.12), and tokio 1.55 in Cargo.lock, which uses it too. The public
+  fields `DownStats::reception` and `UpTrack::sender_report` hold a parking_lot 0.13 `Mutex`.
+
 ## 0.4.1 (2026-12-21)
 
 Documentation, and two small fixes; no API change.
