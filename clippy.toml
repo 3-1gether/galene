@@ -1,0 +1,8 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+max-fn-params-bools = 1
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "parking_lot's: no poisoning" },
+    { path = "std::sync::RwLock", reason = "parking_lot's: no poisoning" },
+    { path = "std::sync::Condvar", reason = "parking_lot's: no poisoning" },
+]

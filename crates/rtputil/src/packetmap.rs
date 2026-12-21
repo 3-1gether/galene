@@ -6,7 +6,8 @@
 //! original sequence numbers.
 
 use std::cmp::Ordering::{Greater, Less};
-use std::sync::Mutex;
+
+use parking_lot::Mutex;
 
 use crate::{compare, lock};
 

@@ -2,7 +2,7 @@
 //! group over plain HTTP.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
 use aes::Aes128;
@@ -12,6 +12,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use rtc::sdp::SessionDescription;
 
@@ -21,7 +22,7 @@ use crate::config::Creds;
 use crate::group::{self, Client, Group, JoinError};
 use crate::media::{PcEvent, UpConn, UpTrack, new_up_conn};
 use crate::sdpfrag::{self, SdpFrag};
-use crate::web::{bearer, origin_allowed, parse_group_name};
+use crate::web::{bearer, origin_allowed, parse_group_name, sender};
 use crate::{precondition, server};
 
 const SDP_LIMIT: usize = 1024 * 1024;
@@ -62,10 +63,10 @@ impl Client for WhipClient {
         self.id.clone()
     }
     fn username(&self) -> String {
-        self.state.lock().unwrap().username.clone()
+        self.state.lock().username.clone()
     }
     fn permissions(&self) -> Vec<String> {
-        self.state.lock().unwrap().permissions.clone()
+        self.state.lock().permissions.clone()
     }
     fn data(&self) -> Map<String, Value> {
         Map::new()
@@ -74,14 +75,14 @@ impl Client for WhipClient {
         self.addr
     }
     fn init(&self, username: String, permissions: Vec<String>) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock();
         s.username = username;
         s.permissions = permissions;
     }
     fn push_client(&self, _: &str, _: &str, _: &str, _: &str, _: &[String], _: &Map<String, Value>) {}
     fn push_conn(&self, _: &Arc<Group>, _: &str, _: Option<Arc<UpConn>>, _: Vec<Arc<UpTrack>>, _: &str) {}
     fn request_conns(&self, target: Arc<dyn Client>, g: &Arc<Group>, _id: &str) {
-        let s = self.state.lock().unwrap();
+        let s = self.state.lock();
         if s.group.as_ref().is_some_and(|mine| Arc::ptr_eq(mine, g))
             && let Some(up) = &s.conn
         {
@@ -94,7 +95,7 @@ impl Client for WhipClient {
     }
     fn close(&self) {
         let (g, conn) = {
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state.lock();
             (s.group.take(), s.conn.take())
         };
         let Some(g) = g else { return };
@@ -198,7 +199,7 @@ async fn endpoint_inner(name: &str, req: Request) -> Response {
     if !ctype.eq_ignore_ascii_case("application/sdp") {
         return (StatusCode::UNSUPPORTED_MEDIA_TYPE, [(header::ACCEPT, "application/sdp")], "bad content type").into_response();
     }
-    let token = bearer(req.headers());
+    let (token, sender) = (bearer(req.headers()), sender(&req));
     let addr = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
     let path = req.uri().path().trim_end_matches('/').to_owned();
     let Ok(body) = axum::body::to_bytes(req.into_body(), SDP_LIMIT).await else {
@@ -215,7 +216,7 @@ async fn endpoint_inner(name: &str, req: Request) -> Response {
         me: me.clone(),
         state: Mutex::new(State::default()),
     });
-    let creds = Creds { username: Some("whip".into()), token, ..Default::default() };
+    let creds = Creds { username: Some("whip".into()), token, sender, ..Default::default() };
     let joined = {
         let (name, client) = (name.to_owned(), client.clone());
         tokio::task::spawn_blocking(move || group::add_client(&name, client, Some(creds))).await
@@ -234,13 +235,13 @@ async fn endpoint_inner(name: &str, req: Request) -> Response {
         }
         Err(_) => return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error"),
     };
-    client.state.lock().unwrap().group = Some(g.clone());
+    client.state.lock().group = Some(g.clone());
     if !client.permissions().iter().any(|p| p == "present") {
         client.close();
         return status(StatusCode::FORBIDDEN, "Forbidden");
     }
     let etag = format!("\"{}\"", new_id());
-    client.state.lock().unwrap().etag = etag.clone();
+    client.state.lock().etag = etag.clone();
 
     let weak = client.me.clone();
     let sink = Arc::new(move |e| {
@@ -264,7 +265,7 @@ async fn endpoint_inner(name: &str, req: Request) -> Response {
             return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
         }
     };
-    client.state.lock().unwrap().conn = Some(up.clone());
+    client.state.lock().conn = Some(up.clone());
     let Some(answer) = up.gathered_description(Duration::from_secs(10)).await else {
         client.close();
         return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
@@ -312,7 +313,7 @@ async fn resource_inner(c: &Arc<WhipClient>, req: Request) -> Response {
         )
             .into_response();
     }
-    let etag = c.state.lock().unwrap().etag.clone();
+    let etag = c.state.lock().etag.clone();
     if method != Method::DELETE && method != Method::PATCH {
         return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "OPTIONS, DELETE, PATCH")], "method not allowed").into_response();
     }
@@ -336,7 +337,7 @@ async fn resource_inner(c: &Arc<WhipClient>, req: Request) -> Response {
         log::info!("WHIP trickle ICE: {e}");
         return status(StatusCode::BAD_REQUEST, "bad request");
     }
-    let Some(up) = c.state.lock().unwrap().conn.clone() else { return status(StatusCode::NOT_FOUND, "not found") };
+    let Some(up) = c.state.lock().conn.clone() else { return status(StatusCode::NOT_FOUND, "not found") };
     let remote = up.remote_sdp().await.and_then(|s| parse_sdp(&s));
     let Some(remote) = remote else { return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error") };
     if frag.ufrag_pwd() != sdpfrag::sdp_ufrag_pwd(&remote) {
@@ -351,7 +352,7 @@ async fn resource_inner(c: &Arc<WhipClient>, req: Request) -> Response {
         };
         let Some(answer) = answer else { return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error") };
         let etag = format!("\"{}\"", new_id());
-        c.state.lock().unwrap().etag = etag.clone();
+        c.state.lock().etag = etag.clone();
         return (
             [(header::CONTENT_TYPE, "application/trickle-ice-sdpfrag".to_owned()), (header::ETAG, etag)],
             sdpfrag::from_sdp(&answer).marshal(),

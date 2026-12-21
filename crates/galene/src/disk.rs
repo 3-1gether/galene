@@ -3,14 +3,15 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 
 use galene_diskwriter::{Action, Kind, Recorder, StreamRecorder, TrackSpec};
+use parking_lot::Mutex;
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 use serde_json::{Map, Value};
 use tokio::sync::{broadcast, oneshot};
 
-use crate::group::{self, Client, Group};
+use crate::group::{self, Client, Group, JoinError};
 use crate::media::{UpConn, UpTrack};
 use crate::server;
 
@@ -23,7 +24,7 @@ pub struct DiskClient {
     conns: Mutex<Option<HashMap<String, oneshot::Sender<()>>>>,
 }
 
-pub fn start(g: &Arc<Group>) -> Result<Arc<dyn Client>, String> {
+pub fn start(g: &Arc<Group>) -> Result<Arc<dyn Client>, JoinError> {
     let client = Arc::new_cyclic(|me| DiskClient {
         id: hex_id(),
         group: g.clone(),
@@ -31,7 +32,7 @@ pub fn start(g: &Arc<Group>) -> Result<Arc<dyn Client>, String> {
         me: me.clone(),
         conns: Mutex::new(Some(HashMap::new())),
     });
-    group::add_client(&g.name, client.clone(), None).map_err(|e| format!("{e:?}"))?;
+    group::add_client(&g.name, client.clone(), None)?;
     Ok(client)
 }
 
@@ -67,7 +68,7 @@ impl Client for DiskClient {
         if !Arc::ptr_eq(g, &self.group) {
             return;
         }
-        let mut conns = self.conns.lock().unwrap();
+        let mut conns = self.conns.lock();
         let Some(conns) = conns.as_mut() else { return };
         if !replace.is_empty() {
             conns.remove(replace);
@@ -114,7 +115,7 @@ impl Client for DiskClient {
 
     fn close(&self) {
         // Dropping the senders stops every recording task.
-        self.conns.lock().unwrap().take();
+        self.conns.lock().take();
     }
 }
 
@@ -143,7 +144,7 @@ async fn record(mut rec: StreamRecorder, tracks: Vec<Arc<UpTrack>>, mut stopped:
         };
         let Some(packet) = packet else { break };
         let track = &tracks[index];
-        let report = *track.sender_report.lock().unwrap();
+        let report = *track.sender_report.lock();
         if report != reports[index] {
             reports[index] = report;
             if let Some((ntp, rtp)) = report {

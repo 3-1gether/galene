@@ -4,9 +4,9 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
 
+use parking_lot::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -118,7 +118,7 @@ impl TokenStore {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock()
     }
 
     /// Fetches a token and the store's ETag; [`Error::NotFound`] if absent.
@@ -577,5 +577,5 @@ mod tests {
 
 #[cfg(test)]
 #[path = "../../../../tests/galene/token/stateful_test.rs"]
-#[allow(clippy::needless_bool)] // mirrors Go's `equal` literally
+#[allow(clippy::needless_bool, reason = "mirrors Go's `equal` literally")]
 mod galene_stateful_test;

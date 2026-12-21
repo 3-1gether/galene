@@ -156,23 +156,19 @@ impl SampleBuilder {
 mod tests {
     use super::*;
 
-    fn vp8(seq: u16, ts: u32, start: bool, marker: bool) -> Pkt {
-        let d = if start { 0x10 } else { 0x00 };
-        Pkt {
-            seq,
-            ts,
-            marker,
-            payload: Bytes::from(vec![d, seq as u8, 1, 2, 3]),
-        }
-    }
-
-    /// Three-packet frames starting at `seq`.
+    /// Three-packet VP8 frames starting at `seq`: the first packet starts
+    /// the frame, the last has the marker.
     fn frame(seq: u16, ts: u32) -> [Pkt; 3] {
-        [
-            vp8(seq, ts, true, false),
-            vp8(seq.wrapping_add(1), ts, false, false),
-            vp8(seq.wrapping_add(2), ts, false, true),
-        ]
+        [0, 1, 2].map(|i| {
+            let seq = seq.wrapping_add(i);
+            let d = if i == 0 { 0x10 } else { 0x00 };
+            Pkt {
+                seq,
+                ts,
+                marker: i == 2,
+                payload: Bytes::from(vec![d, seq as u8, 1, 2, 3]),
+            }
+        })
     }
 
     fn drain(b: &mut SampleBuilder, force: bool) -> Vec<u32> {

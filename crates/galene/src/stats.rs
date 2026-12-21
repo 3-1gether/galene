@@ -30,7 +30,7 @@ pub async fn up(c: &UpConn) -> Value {
         .iter()
         .map(|t| {
             // What the server last reported to the publisher (its receiver reports).
-            let (loss, jitter) = c.reports.lock().unwrap().get(&t.ssrc).copied().unwrap_or_default();
+            let (loss, jitter) = c.reports.lock().get(&t.ssrc).copied().unwrap_or_default();
             let mut v = json!({
                 "bitrate": t.rate.estimate() * 8,
                 "maxBitrate": t.max_up_bitrate(),
@@ -56,7 +56,7 @@ pub async fn down(c: &DownConn) -> Value {
         .tracks
         .iter()
         .map(|t| {
-            let (loss, jitter) = *t.stats.loss.lock().unwrap();
+            let (loss, jitter) = *t.stats.loss.lock();
             let mut v = json!({
                 "bitrate": t.stats.rate.estimate() * 8,
                 "maxBitrate": t.stats.get_max_bitrate().0,

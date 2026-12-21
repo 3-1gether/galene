@@ -1,8 +1,9 @@
 //! Packet and byte rate estimator (Galène `estimator`).
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
+
+use parking_lot::Mutex;
 
 use crate::{lock, rtptime};
 use rtptime::JIFFIES_PER_SEC;
@@ -16,7 +17,7 @@ pub struct Estimator {
     interval: u64,
     /// Bytes (high 32 bits) and packets (low 32 bits) of the current
     /// interval, in one atomic so that `accumulate`, called for every
-    /// packet, takes no lock.  (Releasing a contended std mutex costs a
+    /// packet, takes no lock.  (Releasing a contended mutex costs a
     /// futex wake-up; under Galène's TestEstimatorParallel that made
     /// intervals end mid-packet seven times more often.)
     count: AtomicU64,

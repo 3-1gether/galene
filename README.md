@@ -96,6 +96,27 @@ wants): `group-pages` (Galène's web client's pages, `.status` and `/public-grou
 `admin-api` (`/galene-api/`, which `galenectl` uses) and `recording`. What isn't built isn't
 served. 2gether uses none of them.
 
+### Changes in 0.3
+
+For library users, these break code written for 0.2:
+
+- Locks are `parking_lot`'s, which aren't poisoned: `media::Reports`, `DownStats::loss` and
+  `UpTrack::sender_report` hold a `parking_lot::Mutex`, whose `lock()` returns the guard itself.
+- The sender of a request is passed, not read from the task: `web::sender()` and
+  `throttle::from_sender` are gone. Take `web::Sender` as an extractor (or call
+  `web::sender(&req)`), and give it to `throttle::wait(group, user, sender)`,
+  `throttle::matches(.., given, sender)`, `api::check_admin(headers, sender, group, user)`
+  and `config::has_permission_with_password(.., perm, sender)`. `ClientCredentials` has a
+  `sender` field, which the password checks of `add_client` and `get_permission` count against.
+- Renamed or retyped: `throttle::record(g, u, right)` is `record_wrong`/`record_right(g, u,
+  sender)`; `Group::set_locked(bool, &str)` is `set_locked(Option<&str>)`;
+  `Group::status(bool, base)` takes `StatusFor::Anyone` or `StatusFor::Member`;
+  `UpConn::replace(bool)` is `replace()` and `take_replace()`; `DownConn::negotiate(bool)` takes
+  the `Negotiation` it wants.
+- Errors: `JoinError` implements `Display` and `Error`, and `disk::start` returns it;
+  `config::make_token`, `edit_token` and `list_tokens` fail with a `TokenError`.
+- `config::store()` and `config::tokens()` return an `Arc` instead of a `&'static`.
+
 ## Where it differs from Galène
 
 Against abuse, it also:

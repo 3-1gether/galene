@@ -9,9 +9,10 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use tokio::net::UdpSocket;
 
 const IDLE: Duration = Duration::from_secs(60);
@@ -88,7 +89,7 @@ impl UdpMux {
         let mut buf = vec![0u8; 2048];
         loop {
             let Ok((n, from)) = self.socket.recv_from(&mut buf).await else { continue };
-            let known = self.peers.lock().unwrap().get(&from).cloned();
+            let known = self.peers.lock().get(&from).cloned();
             let proxy = match known {
                 Some(p) => p,
                 None => match self.connect(from, &buf[..n]).await {
@@ -103,10 +104,10 @@ impl UdpMux {
     /// A new remote: find its connection from the STUN username and start relaying.
     async fn connect(self: &Arc<Self>, from: SocketAddr, first: &[u8]) -> Option<Arc<UdpSocket>> {
         let ufrag = stun_local_ufrag(first)?;
-        let port = *self.ufrags.lock().unwrap().get(ufrag)?;
+        let port = *self.ufrags.lock().get(ufrag)?;
         let proxy = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.ok()?);
         proxy.connect((Ipv4Addr::LOCALHOST, port)).await.ok()?;
-        self.peers.lock().unwrap().insert(from, proxy.clone());
+        self.peers.lock().insert(from, proxy.clone());
         let me = self.clone();
         let p = proxy.clone();
         tokio::spawn(async move {
@@ -114,18 +115,18 @@ impl UdpMux {
             while let Ok(Ok(n)) = tokio::time::timeout(IDLE, p.recv(&mut buf)).await {
                 let _ = me.socket.send_to(&buf[..n], from).await;
             }
-            me.peers.lock().unwrap().remove(&from);
+            me.peers.lock().remove(&from);
         });
         Some(proxy)
     }
 
     /// Routes STUN requests for `ufrag` to the connection on `port`.
     pub fn register(&self, ufrag: &str, port: u16) {
-        self.ufrags.lock().unwrap().insert(ufrag.to_owned(), port);
+        self.ufrags.lock().insert(ufrag.to_owned(), port);
     }
 
     pub fn unregister(&self, port: u16) {
-        self.ufrags.lock().unwrap().retain(|_, p| *p != port);
+        self.ufrags.lock().retain(|_, p| *p != port);
     }
 
     /// Our loopback host candidate becomes one candidate per interface address on the

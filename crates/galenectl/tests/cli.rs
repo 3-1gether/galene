@@ -1,13 +1,16 @@
 //! Runs the galenectl binary against a mock Galène API server and checks
 //! the requests it sends, its output and its exit codes.
 
+#![allow(clippy::unwrap_used, reason = "test helpers")]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 #[derive(Debug)]
@@ -67,7 +70,7 @@ fn serve(responses: Vec<Resp>) -> (String, Arc<Mutex<Vec<Req>>>) {
             let mut body = vec![0; len];
             r.read_exact(&mut body).unwrap();
             let body = String::from_utf8(body).unwrap();
-            log2.lock().unwrap().push(Req {
+            log2.lock().push(Req {
                 method,
                 path,
                 headers,
@@ -141,7 +144,7 @@ fn api(responses: Vec<Resp>, args: &[&str], stdin: &str) -> (Output, Vec<Req>) {
     ];
     a.extend(args);
     let out = run(&a, stdin);
-    let reqs = std::mem::take(&mut *log.lock().unwrap());
+    let reqs = std::mem::take(&mut *log.lock());
     (out, reqs)
 }
 
@@ -498,7 +501,7 @@ fn passwords() {
         "",
     );
     assert_eq!(code(&o), 0, "{}", stderr(&o));
-    let r = &log.lock().unwrap()[0];
+    let r = &log.lock()[0];
     assert_eq!(
         (r.method.as_str(), r.path.as_str()),
         ("PUT", "/galene-api/v0/.groups/g/.users/vimes/.password")
@@ -782,7 +785,7 @@ fn config_file() {
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     // the token takes precedence over the username
     assert_eq!(
-        log.lock().unwrap()[0].header("authorization"),
+        log.lock()[0].header("authorization"),
         Some("Bearer tok")
     );
 

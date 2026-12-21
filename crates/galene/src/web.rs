@@ -1,6 +1,7 @@
 //! HTTP(S) front end (webserver/webserver.go): static files, group pages, status, the
 //! WebSocket endpoint, recordings, the admin API and WHIP.
 
+use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -9,21 +10,22 @@ use std::time::SystemTime;
 
 use axum::Router;
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{ConnectInfo, FromRequest, Request};
+use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Request};
 #[cfg(feature = "recording")]
 use axum::http::Method;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::request::Parts;
+use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
 use crate::config;
 #[cfg(feature = "group-pages")]
-use crate::group::{self, JoinError};
+use crate::group::{self, JoinError, StatusFor};
 use crate::{app, server};
 
 pub fn router() -> Router {
-    #[allow(unused_mut)] // with no optional parts
+    #[allow(unused_mut, reason = "with no optional parts")]
     let mut r = Router::new().route("/ws", axum::routing::any(ws));
     #[cfg(feature = "group-pages")]
     {
@@ -49,17 +51,29 @@ pub fn router() -> Router {
     r.merge((app().routes)())
         .fallback(static_files)
         .layer(axum::middleware::map_request(host_from_authority))
-        .layer(axum::middleware::from_fn(with_sender))
 }
 
-tokio::task_local! {
-    static SENDER: IpAddr;
+/// Who sent `req`, for [`galene_config::throttle`]: someone guessing a password then makes only
+/// themselves wait. `None` without the peer's address (a request made in-process), which counts
+/// for everyone. Compared, never stored or logged.
+pub fn sender<B>(req: &axum::http::Request<B>) -> Option<IpAddr> {
+    sender_in(req.extensions(), req.headers())
 }
 
-/// Who sent the request this task is answering, for [`galene_config::throttle::from_sender`]:
-/// someone guessing a password then makes only themselves wait. Compared, never stored or logged.
-pub fn sender() -> Option<IpAddr> {
-    SENDER.try_with(|s| *s).ok()
+fn sender_in(extensions: &Extensions, headers: &HeaderMap) -> Option<IpAddr> {
+    extensions.get::<ConnectInfo<SocketAddr>>().map(|c| sender_of(c.0, headers))
+}
+
+/// [`sender`], as an extractor for a handler.
+#[derive(Clone, Copy)]
+pub struct Sender(pub Option<IpAddr>);
+
+impl<S: Sync> FromRequestParts<S> for Sender {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        Ok(Sender(sender_in(&parts.extensions, &parts.headers)))
+    }
 }
 
 /// The address a request came from: the peer's, or behind a reverse proxy on this host the one
@@ -71,13 +85,6 @@ fn sender_of(peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
     }
     let reported = headers.get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok());
     reported.and_then(|v| v.rsplit(',').next()).and_then(|a| a.trim().parse().ok()).unwrap_or(peer)
-}
-
-async fn with_sender(req: Request, next: axum::middleware::Next) -> Response {
-    match req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| sender_of(c.0, req.headers())) {
-        Some(who) => SENDER.scope(who, next.run(req)).await,
-        None => next.run(req).await,
-    }
 }
 
 pub async fn serve(addr: &str) -> std::io::Result<()> {
@@ -406,7 +413,7 @@ async fn group_page(req: Request) -> Response {
     let (dir, kind, rest) = split_path(&path);
     match (kind, rest) {
         #[cfg(feature = "group-pages")]
-        (".status", "") => group_status(dir, req.headers()),
+        (".status", "") => group_status(dir, req.headers()).await,
         #[cfg(feature = "group-pages")]
         (".status.json", "") => Redirect::permanent(&format!("{dir}/.status")).into_response(),
         #[cfg(feature = "whip")]
@@ -455,11 +462,12 @@ fn json_response(v: &serde_json::Value) -> Response {
 }
 
 #[cfg(feature = "group-pages")]
-fn group_status(dir: &str, headers: &HeaderMap) -> Response {
+async fn group_status(dir: &str, headers: &HeaderMap) -> Response {
     let Some(name) = parse_group_name("/group/", dir) else { return not_found() };
-    match group::peek(&name) {
-        Ok(g) => json_response(&g.status(false, request_base_url(headers).as_ref())),
-        Err(e) => group_error(e),
+    match tokio::task::spawn_blocking(move || group::peek(&name)).await {
+        Ok(Ok(g)) => json_response(&g.status(StatusFor::Anyone, request_base_url(headers).as_ref())),
+        Ok(Err(e)) => group_error(e),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response(),
     }
 }
 
@@ -484,9 +492,9 @@ async fn ws(req: Request) -> Response {
 
 /// Basic-auth check that the user may record in `group` (checkRecordPermission in Go).
 #[cfg(feature = "recording")]
-fn record_permission(headers: &HeaderMap, group: &str) -> bool {
+fn record_permission(headers: &HeaderMap, sender: Option<IpAddr>, group: &str) -> bool {
     let Some((user, pass)) = basic_auth(headers) else { return false };
-    config::has_permission_with_password(group, &user, &pass, "record")
+    config::has_permission_with_password(group, &user, &pass, "record", sender)
 }
 
 pub fn basic_auth(headers: &HeaderMap) -> Option<(String, String)> {
@@ -518,7 +526,7 @@ async fn recordings(req: Request) -> Response {
     let Some(full) = safe_join(&root, p.trim_end_matches('/')) else {
         return (StatusCode::BAD_REQUEST, "Bad character in filename").into_response();
     };
-    let Ok(meta) = std::fs::metadata(&full) else { return not_found() };
+    let Ok(meta) = tokio::fs::metadata(&full).await else { return not_found() };
     let (group, filename) = if meta.is_dir() {
         (parse_group_name("", p.trim_end_matches('/')), String::new())
     } else {
@@ -530,10 +538,10 @@ async fn recordings(req: Request) -> Response {
     if path != canonical {
         return Redirect::permanent(&canonical).into_response();
     }
-    let headers = req.headers().clone();
+    let (headers, who) = (req.headers().clone(), sender(&req));
     let allowed = tokio::task::spawn_blocking({
         let group = group.clone();
-        move || record_permission(&headers, &group)
+        move || record_permission(&headers, who, &group)
     })
     .await
     .unwrap_or(false);
@@ -547,7 +555,9 @@ async fn recordings(req: Request) -> Response {
         if req.method() != Method::GET && req.method() != Method::HEAD {
             return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "OPTIONS, HEAD,GET")], "method not allowed").into_response();
         }
-        return recordings_index(&group, &full);
+        return tokio::task::spawn_blocking(move || recordings_index(&group, &full))
+            .await
+            .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response());
     }
     // A file still being recorded must not be cached.
     let recent = meta.modified().ok().and_then(|m| SystemTime::now().duration_since(m).ok()).is_none_or(|d| d < Duration::from_secs(60));
@@ -609,7 +619,7 @@ async fn recordings_action(group: &str, req: Request) -> Response {
             let Some(path) = safe_join(&server().recordings_dir, &format!("{group}/{filename}")) else {
                 return (StatusCode::BAD_REQUEST, "Bad character in filename").into_response();
             };
-            match std::fs::remove_file(path) {
+            match tokio::fs::remove_file(path).await {
                 Ok(()) => (StatusCode::SEE_OTHER, [(header::LOCATION, format!("/recordings/{group}/"))]).into_response(),
                 Err(_) => not_found(),
             }
@@ -639,7 +649,8 @@ mod tests {
 }
 
 /// What this port does that Go doesn't, against abuse.
-#[cfg(all(test, feature = "group-pages", feature = "whip", feature = "admin-api"))]
+#[cfg(test)]
+#[cfg(all(feature = "group-pages", feature = "whip", feature = "admin-api"))]
 mod hardening_tests {
     use std::sync::Arc;
 
@@ -768,6 +779,38 @@ mod hardening_tests {
         }
     }
 
+    /// Wrong passwords count against who sent them, through the router and the thread the check
+    /// runs on: a guesser makes only themselves wait, until fifty from all senders make everyone
+    /// wait.
+    #[tokio::test]
+    async fn wrong_passwords_count_against_their_sender() {
+        let _serial = crate::SERIAL.lock().await;
+        let (_groups, data) = setup();
+        std::fs::write(data.path().join("config.json"), r#"{"users": {"keeper": {"password": "pw", "permissions": "admin"}}}"#).unwrap();
+        galene_config::throttle::enable(true);
+        let get = |from: [u8; 4], password: &str| {
+            let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("keeper:{password}")));
+            let req = Request::builder()
+                .uri("/galene-api/v0/.groups/")
+                .header("Authorization", auth)
+                .extension(ConnectInfo(SocketAddr::from((from, 40000))))
+                .body(Body::empty())
+                .unwrap();
+            async move { router().oneshot(req).await.unwrap().status() }
+        };
+        let (guesser, owner) = ([203, 0, 113, 5], [203, 0, 113, 6]);
+        for _ in 0..5 {
+            assert_eq!(get(guesser, "wrong").await, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(get(guesser, "pw").await, StatusCode::UNAUTHORIZED, "the guesser waits");
+        assert_eq!(get(owner, "pw").await, StatusCode::OK, "the owner doesn't");
+        for i in 0..50 {
+            assert_eq!(get([198, 51, 100, i], "wrong").await, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(get(owner, "pw").await, StatusCode::UNAUTHORIZED, "after fifty from all, everyone waits");
+        galene_config::throttle::reset();
+    }
+
     #[test]
     fn the_sender_is_the_peer_or_what_a_local_proxy_reports() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
@@ -802,7 +845,8 @@ mod hardening_tests {
     }
 }
 
-#[cfg(all(test, feature = "whip"))] // it uses WHIP's helpers
+#[cfg(test)]
+#[cfg(feature = "whip")] // it uses WHIP's helpers
 #[path = "../../../tests/galene/webserver/webserver_test.rs"]
 mod galene_webserver_test;
 

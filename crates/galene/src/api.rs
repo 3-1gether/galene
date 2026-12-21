@@ -1,6 +1,8 @@
 //! The administrative API under /galene-api/v0/ (webserver/api.go): group, user,
 //! password, key and token management, and statistics.
 
+use std::net::IpAddr;
+
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -11,7 +13,7 @@ use serde::de::DeserializeOwned;
 
 use crate::config::{Creds, conf, store, tokens};
 use crate::precondition;
-use crate::web::{basic_auth, bearer, origin_allowed};
+use crate::web::{basic_auth, bearer, origin_allowed, sender};
 
 const MAX_MESSAGE: usize = 1024 * 1024;
 
@@ -50,24 +52,30 @@ fn fail_authentication() -> Response {
     (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "basic realm=\"/galene-api/\"")], "Haha!").into_response()
 }
 
-/// globalAdminMatch in Go: a user in config.json with the admin permission.
+/// globalAdminMatch in Go: a user in config.json with the admin permission. Wrong passwords
+/// count for everyone.
 pub fn global_admin_match(username: &str, password: &str) -> Result<bool, Error> {
+    global_admin_match_from(username, password, None)
+}
+
+/// [`global_admin_match`], with wrong passwords counted against `sender`.
+fn global_admin_match_from(username: &str, password: &str, sender: Option<IpAddr>) -> Result<bool, Error> {
     let conf = store().configuration()?;
     let Some(u) = conf.users.get(username) else { return Ok(false) };
-    Ok(galene_config::throttle::matches("", username, &u.password, password)?
+    Ok(galene_config::throttle::matches("", username, &u.password, password, sender)?
         && u.permissions.permissions(None).iter().any(|p| p == "admin"))
 }
 
 /// checkGlobalAdminToken in Go.
 fn global_admin_token(tok: &str) -> bool {
-    let Ok(t) = galene_config::token::parse(tok, &[], tokens()) else { return false };
+    let Ok(t) = galene_config::token::parse(tok, &[], &tokens()) else { return false };
     t.check(&conf().canonical_host, "").is_ok_and(|(_, perms)| perms.iter().any(|p| p == "admin"))
 }
 
 /// isAdminOrExplicitPassword in Go.
 fn is_admin_or_explicit_password(group: &str, user: &str, creds: &Creds) -> bool {
     if let Some(u) = &creds.username {
-        match global_admin_match(u, &creds.password) {
+        match global_admin_match_from(u, &creds.password, creds.sender) {
             Ok(true) => return true,
             Ok(false) => {}
             Err(e) => {
@@ -82,11 +90,11 @@ fn is_admin_or_explicit_password(group: &str, user: &str, creds: &Creds) -> bool
     let Ok(desc) = store().get_description(group) else { return false };
     if !user.is_empty()
         && let Some(u) = desc.users.as_ref().and_then(|us| us.get(user))
-        && galene_config::throttle::matches(group, user, &u.password, &creds.password).unwrap_or(false)
+        && galene_config::throttle::matches(group, user, &u.password, &creds.password, creds.sender).unwrap_or(false)
     {
         return true;
     }
-    match desc.get_permission(group, creds, &conf().canonical_host, tokens()) {
+    match desc.get_permission(group, creds, &conf().canonical_host, &tokens()) {
         Ok((_, perms)) => perms.iter().any(|p| p == "admin"),
         Err(Error::NotAuthorised(NotAuthorised::NoSuchUsername)) => false,
         Err(e) => {
@@ -96,8 +104,8 @@ fn is_admin_or_explicit_password(group: &str, user: &str, creds: &Creds) -> bool
     }
 }
 
-fn credentials(headers: &HeaderMap) -> Creds {
-    let mut creds = Creds { token: bearer(headers), ..Default::default() };
+fn credentials(headers: &HeaderMap, sender: Option<IpAddr>) -> Creds {
+    let mut creds = Creds { token: bearer(headers), sender, ..Default::default() };
     if let Some((u, p)) = basic_auth(headers) {
         creds.username = Some(u);
         creds.password = p;
@@ -105,13 +113,13 @@ fn credentials(headers: &HeaderMap) -> Creds {
     creds
 }
 
-/// Password hashing is slow; keep it off the async threads. The sender is read here, in the
-/// request's task: the check it returns may run in another, where [`crate::web::sender`] is unknown.
-pub fn check_admin(headers: &HeaderMap, group: &str, user: &str) -> impl Future<Output = Result<(), Response>> + Send + 'static {
-    let creds = credentials(headers);
+/// Whether the request's credentials (`headers`) are an administrator's of `group`, or `user`'s;
+/// wrong passwords count against `sender` ([`crate::web::sender`]). Password hashing is slow; the
+/// check runs off the async threads, and the future needs nothing borrowed from the request.
+pub fn check_admin(headers: &HeaderMap, sender: Option<IpAddr>, group: &str, user: &str) -> impl Future<Output = Result<(), Response>> + Send + 'static {
+    let creds = credentials(headers, sender);
     let (group, user) = (group.to_owned(), user.to_owned());
-    let who = crate::web::sender();
-    let check = move || galene_config::throttle::from_sender(who, || is_admin_or_explicit_password(&group, &user, &creds));
+    let check = move || is_admin_or_explicit_password(&group, &user, &creds);
     async move {
         let ok = tokio::task::spawn_blocking(check).await.unwrap_or(false);
         if ok { Ok(()) } else { Err(fail_authentication()) }
@@ -247,7 +255,7 @@ async fn dispatch(path: &str, req: Request) -> Res {
             if let Some(r) = cors_preflight(&req, "HEAD, GET") {
                 return Ok(r);
             }
-            check_admin(req.headers(), "", "").await?;
+            check_admin(req.headers(), sender(&req), "", "").await?;
             if req.method() != Method::HEAD && req.method() != Method::GET {
                 return Err(method_not_allowed("HEAD, GET"));
             }
@@ -268,7 +276,7 @@ async fn groups(path: &str, req: Request) -> Res {
         if let Some(r) = cors_preflight(&req, "HEAD, GET") {
             return Ok(r);
         }
-        check_admin(req.headers(), "", "").await?;
+        check_admin(req.headers(), sender(&req), "", "").await?;
         if req.method() != Method::HEAD && req.method() != Method::GET {
             return Err(method_not_allowed("HEAD, GET"));
         }
@@ -283,7 +291,7 @@ async fn groups(path: &str, req: Request) -> Res {
                 "" => user(&g, String::new(), wildcard, req).await,
                 "/.password" => password(&g, String::new(), wildcard, req).await,
                 _ => {
-                    check_admin(req.headers(), &g, "").await?;
+                    check_admin(req.headers(), sender(&req), &g, "").await?;
                     Err(crate::web::not_found())
                 }
             };
@@ -292,7 +300,7 @@ async fn groups(path: &str, req: Request) -> Res {
         ".tokens" => return token_handler(&g, rest, req).await,
         "" => {}
         _ => {
-            check_admin(req.headers(), &g, "").await?;
+            check_admin(req.headers(), sender(&req), &g, "").await?;
             return Err(crate::web::not_found());
         }
     }
@@ -300,7 +308,7 @@ async fn groups(path: &str, req: Request) -> Res {
     if let Some(r) = cors_preflight(&req, "HEAD, GET, PUT, DELETE") {
         return Ok(r);
     }
-    check_admin(req.headers(), &g, "").await?;
+    check_admin(req.headers(), sender(&req), &g, "").await?;
     let method = req.method().clone();
     if method == Method::HEAD || method == Method::GET {
         let gg = g.clone();
@@ -338,7 +346,7 @@ async fn users(g: &str, path: &str, req: Request) -> Res {
         if let Some(r) = cors_preflight(&req, "HEAD, GET") {
             return Ok(r);
         }
-        check_admin(req.headers(), g, "").await?;
+        check_admin(req.headers(), sender(&req), g, "").await?;
         if req.method() != Method::HEAD && req.method() != Method::GET {
             return Err(method_not_allowed("HEAD, GET"));
         }
@@ -355,7 +363,7 @@ async fn users(g: &str, path: &str, req: Request) -> Res {
     if !first.is_empty() && kind == ".password" && rest.is_empty() {
         return password(g, name, false, req).await;
     }
-    check_admin(req.headers(), g, "").await?;
+    check_admin(req.headers(), sender(&req), g, "").await?;
     Err(crate::web::not_found())
 }
 
@@ -363,7 +371,7 @@ async fn user(g: &str, user: String, wildcard: bool, req: Request) -> Res {
     if let Some(r) = cors_preflight(&req, "HEAD, GET, PUT, DELETE") {
         return Ok(r);
     }
-    check_admin(req.headers(), g, "").await?;
+    check_admin(req.headers(), sender(&req), g, "").await?;
     let method = req.method().clone();
     let (g, u) = (g.to_owned(), user);
     if method == Method::HEAD || method == Method::GET {
@@ -398,7 +406,7 @@ async fn password(g: &str, user: String, wildcard: bool, req: Request) -> Res {
         return Ok(r);
     }
     // Users may change their own password if they log in with it.
-    check_admin(req.headers(), g, if wildcard { "" } else { &user }).await?;
+    check_admin(req.headers(), sender(&req), g, if wildcard { "" } else { &user }).await?;
     let method = req.method().clone();
     let pw: Password = if method == Method::PUT {
         json_body(req, "application/json").await?
@@ -425,7 +433,7 @@ async fn keys(g: &str, req: Request) -> Res {
     if let Some(r) = cors_preflight(&req, "PUT, DELETE") {
         return Ok(r);
     }
-    check_admin(req.headers(), g, "").await?;
+    check_admin(req.headers(), sender(&req), g, "").await?;
     let g = g.to_owned();
     if req.method() == Method::PUT {
         let set: JwkSet = json_body(req, "application/jwk-set+json").await?;
@@ -445,7 +453,7 @@ async fn token_handler(g: &str, path: &str, req: Request) -> Res {
     if let Some(r) = cors_preflight(&req, "HEAD, GET, POST, PUT, DELETE") {
         return Ok(r);
     }
-    check_admin(req.headers(), g, "").await?;
+    check_admin(req.headers(), sender(&req), g, "").await?;
     if !g.is_empty() {
         let gg = g.to_owned();
         blocking(move || store().get_description(&gg)).await.map_err(http_error)?;
@@ -530,6 +538,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "admin-api"))] // through the router's /galene-api/
+#[cfg(test)]
+#[cfg(feature = "admin-api")] // through the router's /galene-api/
 #[path = "../../../tests/galene/webserver/api_test.rs"]
 mod galene_api_test;

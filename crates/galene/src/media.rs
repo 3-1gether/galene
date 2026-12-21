@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use rtc::interceptor::{
@@ -28,6 +28,7 @@ use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 use rtc::sansio::Protocol;
 use futures_util::FutureExt;
 use galene_rtputil::codecs::Flags;
+use parking_lot::Mutex;
 use rtc::{rtcp, rtp};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -254,7 +255,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for ReportTap {
         if let Packet::Rtcp(packets) = &msg.message.packet {
             for p in packets {
                 if let Some(rr) = p.as_any().downcast_ref::<ReceiverReport>() {
-                    let mut reports = self.reports.lock().unwrap();
+                    let mut reports = self.reports.lock();
                     for r in &rr.reports {
                         reports.insert(r.ssrc, (r.fraction_lost, r.jitter));
                     }
@@ -293,7 +294,8 @@ fn configure_nack(registry: Registry, media: &mut MediaEngine) -> Registry {
 struct Handler {
     id: String,
     sink: EventSink,
-    up: Arc<Mutex<Weak<UpConn>>>,
+    /// Set once the connection is made; never for a down connection.
+    up: Arc<OnceLock<Weak<UpConn>>>,
     gathered: tokio::sync::watch::Sender<bool>,
     /// The connection's private UDP port when the single-port mux is on.
     mux_port: Option<u16>,
@@ -324,8 +326,7 @@ impl PeerConnectionEventHandler for Handler {
         }
     }
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
-        let up = self.up.lock().unwrap().upgrade();
-        if let Some(up) = up {
+        if let Some(up) = self.up.get().and_then(Weak::upgrade) {
             tokio::spawn(read_loop(up, track));
         }
     }
@@ -462,11 +463,11 @@ struct Timed(Mutex<Option<(u64, Instant)>>);
 
 impl Timed {
     fn set(&self, v: u64) {
-        *self.0.lock().unwrap() = Some((v, Instant::now()));
+        *self.0.lock() = Some((v, Instant::now()));
     }
     /// The value, or u64::MAX if there has been no report recently (bitrate.Get in Go).
     fn get(&self) -> u64 {
-        match *self.0.lock().unwrap() {
+        match *self.0.lock() {
             Some((v, t)) if t.elapsed() <= REPORT_TIMEOUT => v,
             _ => u64::MAX,
         }
@@ -475,24 +476,34 @@ impl Timed {
 
 /// Bytes per second over roughly the last second.
 #[derive(Default)]
-pub struct RateEstimator(Mutex<(Option<Instant>, u64, u64)>);
+pub struct RateEstimator(Mutex<Rate>);
+
+#[derive(Default)]
+struct Rate {
+    /// When the current interval started.
+    start: Option<Instant>,
+    /// Bytes so far in the current interval.
+    bytes: u64,
+    /// Bytes per second in the last one.
+    rate: u64,
+}
 
 impl RateEstimator {
     pub fn accumulate(&self, bytes: usize) {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.0.lock();
         let now = Instant::now();
-        let start = *s.0.get_or_insert(now);
+        let start = *s.start.get_or_insert(now);
         let elapsed = now.duration_since(start);
         if elapsed >= Duration::from_secs(1) {
-            s.2 = (s.1 as f64 / elapsed.as_secs_f64()) as u64;
-            *s = (Some(now), 0, s.2);
+            s.rate = (s.bytes as f64 / elapsed.as_secs_f64()) as u64;
+            (s.start, s.bytes) = (Some(now), 0);
         }
-        s.1 += bytes as u64;
+        s.bytes += bytes as u64;
     }
     pub fn estimate(&self) -> u64 {
-        let s = self.0.lock().unwrap();
-        match s.0 {
-            Some(t) if t.elapsed() < Duration::from_secs(2) => s.2,
+        let s = self.0.lock();
+        match s.start {
+            Some(t) if t.elapsed() < Duration::from_secs(2) => s.rate,
             _ => 0,
         }
     }
@@ -604,7 +615,7 @@ impl DownStats {
 
 // shortcut: Galène sends its own sender reports to subscribers and derives the RTT from
 // them with these; here the rtc interceptor sends sender reports, so nothing uses them yet.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "nothing reads the time offset yet: see the shortcut above")]
 impl DownStats {
     pub fn set_time_offset(&self, ntp: u64, rtp: u32) {
         self.remote_ntp.store(ntp, Relaxed);
@@ -650,7 +661,7 @@ pub struct UpTrack {
     /// The subscribers; the read loop writes every packet to each of them.
     sinks: Mutex<Vec<Arc<DownSink>>>,
     /// Every packet, for the recorder; created when it first subscribes.
-    packets: std::sync::OnceLock<broadcast::Sender<rtp::Packet>>,
+    packets: OnceLock<broadcast::Sender<rtp::Packet>>,
     last_keyframe_request: Mutex<Option<Instant>>,
     locals: Mutex<Vec<Weak<DownStats>>>,
     /// Latest sender report (ntp, rtp), for recording.
@@ -670,7 +681,7 @@ impl UpTrack {
             return;
         }
         let start = galene_rtputil::codecs::keyframe(&self.codec.mime_type, &p.payload) == Some(true);
-        let mut cache = self.keyframe.lock().unwrap();
+        let mut cache = self.keyframe.lock();
         if start && cache.first().is_none_or(|f| f.header.timestamp != p.header.timestamp) {
             cache.clear();
             cache.push(p.clone());
@@ -685,7 +696,7 @@ impl UpTrack {
 
     /// The cached keyframe sequence up to and including `last`, if `last` is in it.
     fn keyframe_until(&self, last: u16) -> Option<Vec<rtp::Packet>> {
-        let cache = self.keyframe.lock().unwrap();
+        let cache = self.keyframe.lock();
         let end = cache.iter().position(|p| p.header.sequence_number == last)?;
         Some(cache[..=end].to_vec())
     }
@@ -695,7 +706,7 @@ impl UpTrack {
             return;
         }
         {
-            let mut last = self.last_keyframe_request.lock().unwrap();
+            let mut last = self.last_keyframe_request.lock();
             if last.is_some_and(|t| t.elapsed() < KEYFRAME_INTERVAL) {
                 return;
             }
@@ -712,7 +723,7 @@ impl UpTrack {
     /// Writes one packet to every subscriber (the writer goroutines in Go). Its layer flags
     /// are parsed once here rather than per subscriber.
     fn fan_out(&self, p: &rtp::Packet) {
-        let sinks = self.sinks.lock().unwrap();
+        let sinks = self.sinks.lock();
         if sinks.is_empty() {
             return;
         }
@@ -733,7 +744,7 @@ impl UpTrack {
     }
 
     fn add_local(&self, stats: &Arc<DownStats>) {
-        let mut locals = self.locals.lock().unwrap();
+        let mut locals = self.locals.lock();
         locals.retain(|w| w.strong_count() > 0);
         locals.push(Arc::downgrade(stats));
     }
@@ -743,7 +754,7 @@ impl UpTrack {
         let mut minrate = u64::MAX;
         let mut maxrate = MIN_BITRATE;
         let (mut maxsid, mut maxtid) = (0, 0);
-        for stats in self.locals.lock().unwrap().iter().filter_map(Weak::upgrade) {
+        for stats in self.locals.lock().iter().filter_map(Weak::upgrade) {
             let (r, sid, tid) = stats.get_max_bitrate();
             maxsid = maxsid.max(sid);
             maxtid = maxtid.max(tid);
@@ -787,17 +798,21 @@ pub struct UpConn {
 
 impl UpConn {
     pub fn tracks(&self) -> Vec<Arc<UpTrack>> {
-        self.tracks.lock().unwrap().clone()
+        self.tracks.lock().clone()
     }
 
-    /// The id of the stream this one replaces, if any; `reset` clears it.
-    pub fn replace(&self, reset: bool) -> String {
-        let mut r = self.replace.lock().unwrap();
-        if reset { std::mem::take(&mut *r) } else { r.clone() }
+    /// The id of the stream this one replaces, if any.
+    pub fn replace(&self) -> String {
+        self.replace.lock().clone()
+    }
+
+    /// [`replace`](Self::replace), cleared.
+    pub fn take_replace(&self) -> String {
+        std::mem::take(&mut *self.replace.lock())
     }
 
     pub fn set_replace(&self, id: &str) {
-        *self.replace.lock().unwrap() = id.to_owned();
+        *self.replace.lock() = id.to_owned();
     }
 
     /// Tell everyone about this stream 200ms from now, so tracks arriving together are
@@ -818,7 +833,7 @@ impl UpConn {
     }
 
     pub async fn add_ice_candidate(&self, candidate: RTCIceCandidateInit) -> Result<()> {
-        if let Some(pending) = self.pending_ice.lock().unwrap().as_mut() {
+        if let Some(pending) = self.pending_ice.lock().as_mut() {
             check_candidate(&candidate, pending.len())?;
             pending.push(candidate);
             return Ok(());
@@ -829,7 +844,7 @@ impl UpConn {
 
     pub async fn close(&self) {
         self.closed.store(true, Relaxed);
-        self.claim.lock().unwrap().take(); // the id is free again
+        self.claim.lock().take(); // the id is free again
         mux_release(self.mux_port);
         let _ = self.pc.close().await;
     }
@@ -873,18 +888,18 @@ pub struct Claim(String);
 impl Claim {
     /// Claims stream `id`: `None` while a connection publishes it.
     pub fn new(id: &str) -> Option<Claim> {
-        PUBLISHERS.lock().unwrap().insert(id.to_owned()).then(|| Claim(id.to_owned()))
+        PUBLISHERS.lock().insert(id.to_owned()).then(|| Claim(id.to_owned()))
     }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        PUBLISHERS.lock().unwrap().remove(&self.0);
+        PUBLISHERS.lock().remove(&self.0);
     }
 }
 
 /// Builds an up connection from the client's offer and returns it with our answer.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the stream's names, its offer and its two callbacks")]
 pub async fn new_up_conn(
     cfg: &PcConfig,
     id: &str,
@@ -897,7 +912,7 @@ pub async fn new_up_conn(
 ) -> Result<(Arc<UpConn>, String)> {
     check_offer(0, &[], &offer)?;
     let claim = Claim::new(id).ok_or_else(|| Error::Other("this stream id is someone else's".into()))?;
-    let slot = Arc::new(Mutex::new(Weak::new()));
+    let slot = Arc::new(OnceLock::new());
     let (gathered_tx, gathered) = tokio::sync::watch::channel(false);
     let handler = Handler { id: id.to_owned(), sink, up: slot.clone(), gathered: gathered_tx, mux_port: None };
     let reports = Reports::default();
@@ -919,7 +934,7 @@ pub async fn new_up_conn(
         mux_port,
         reports,
     });
-    *slot.lock().unwrap() = Arc::downgrade(&up);
+    let _ = slot.set(Arc::downgrade(&up));
 
     let answer = async {
         for line in offer.lines() {
@@ -945,7 +960,7 @@ pub async fn new_up_conn(
             return Err(e);
         }
     };
-    let pending = up.pending_ice.lock().unwrap().take().unwrap_or_default();
+    let pending = up.pending_ice.lock().take().unwrap_or_default();
     for c in pending {
         let _ = pc.add_ice_candidate(c).await;
     }
@@ -998,7 +1013,7 @@ async fn read_loop(up: Arc<UpConn>, remote: Arc<dyn TrackRemote>) {
                         });
                         layers.insert(ssrc, track.clone());
                         {
-                            let mut tracks = up.tracks.lock().unwrap();
+                            let mut tracks = up.tracks.lock();
                             tracks.push(track.clone());
                             tracks.sort_by_key(|t| (t.kind != RtpCodecKind::Audio, rid_rank(&t.rid)));
                         }
@@ -1018,7 +1033,7 @@ async fn read_loop(up: Arc<UpConn>, remote: Arc<dyn TrackRemote>) {
                     if let Some(sr) = p.as_any().downcast_ref::<SenderReport>()
                         && let Some(l) = layers.get(&sr.ssrc)
                     {
-                        *l.sender_report.lock().unwrap() = Some((sr.ntp_time, sr.rtp_time));
+                        *l.sender_report.lock() = Some((sr.ntp_time, sr.rtp_time));
                     }
                 }
             }
@@ -1095,14 +1110,14 @@ pub struct DownTrack {
 impl Drop for DownTrack {
     fn drop(&mut self) {
         self.task.abort();
-        self.remote.sinks.lock().unwrap().retain(|s| !Arc::ptr_eq(s, &self.sink));
+        self.remote.sinks.lock().retain(|s| !Arc::ptr_eq(s, &self.sink));
     }
 }
 
 impl DownConn {
     pub async fn new(cfg: &PcConfig, remote: Arc<UpConn>, sink: EventSink) -> Result<Self> {
         let gathered = tokio::sync::watch::channel(false).0;
-        let handler = Handler { id: remote.id.clone(), sink, up: Arc::new(Mutex::new(Weak::new())), gathered, mux_port: None };
+        let handler = Handler { id: remote.id.clone(), sink, up: Arc::default(), gathered, mux_port: None };
         let (pc, mux_port) = new_pc(cfg, handler, None).await?;
         Ok(DownConn {
             id: remote.id.clone(),
@@ -1202,22 +1217,21 @@ impl DownConn {
             state: Mutex::new(SinkState::default()),
             bound: tokio::sync::Notify::new(),
         });
-        remote.sinks.lock().unwrap().push(sink.clone());
+        remote.sinks.lock().push(sink.clone());
         let task = tokio::spawn(read_feedback(remote.clone(), sink.clone()));
         self.tracks.push(DownTrack { remote, sender, sink, task, stats, limit_sid });
         Ok(())
     }
 
-    /// Returns an offer to send, or None if one is already in flight (the answer will
-    /// trigger the next round).
-    pub async fn negotiate(&mut self, restart_ice: bool) -> Result<Option<String>> {
+    /// Returns an offer to send, restarting ICE if `want` is [`Negotiation::RestartIce`], or None
+    /// if one is already in flight (the answer will trigger the next round).
+    pub async fn negotiate(&mut self, want: Negotiation) -> Result<Option<String>> {
         if self.have_local_offer {
-            let want = if restart_ice { Negotiation::RestartIce } else { Negotiation::Needed };
             self.negotiation = self.negotiation.max(want);
             return Ok(None);
         }
         self.negotiation = Negotiation::Unneeded;
-        let offer = self.pc.create_offer(Some(RTCOfferOptions { ice_restart: restart_ice })).await?;
+        let offer = self.pc.create_offer(Some(RTCOfferOptions { ice_restart: want == Negotiation::RestartIce })).await?;
         let sdp = offer.sdp.clone();
         self.pc.set_local_description(offer).await?;
         self.have_local_offer = true;
@@ -1406,7 +1420,7 @@ impl DownSink {
     }
 
     fn push(&self, up: &UpTrack, p: &rtp::Packet, flags: Option<Flags>) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock();
         let limit_sid = self.limit_sid.load(Relaxed);
         if !st.bound {
             // Until the subscriber's transceiver is bound, writes fail. Probe with
@@ -1466,7 +1480,7 @@ async fn read_feedback(up: Arc<UpTrack>, sink: Arc<DownSink>) {
                     stats.max_remb_bitrate.set((remb.bitrate + 0.5) as u64);
                 } else if let Some(rr) = a.downcast_ref::<ReceiverReport>() {
                     for r in rr.reports.iter().filter(|r| r.ssrc == ssrc) {
-                        *stats.loss.lock().unwrap() = (r.fraction_lost, r.jitter);
+                        *stats.loss.lock() = (r.fraction_lost, r.jitter);
                         stats.update_rate(r.fraction_lost);
                         adjust = true;
                     }
@@ -1474,13 +1488,13 @@ async fn read_feedback(up: Arc<UpTrack>, sink: Arc<DownSink>) {
             }
             if adjust && up.layered {
                 let limit_sid = sink.limit_sid.load(Relaxed);
-                let mut st = sink.state.lock().unwrap();
+                let mut st = sink.state.lock();
                 st.layers.adjust(limit_sid, stats.get_max_bitrate().0, stats.rate.estimate() * 8);
                 stats.set_layer_info(st.layers.info(limit_sid));
             }
         }
         // Unbound (renegotiated away): the next packet probes again.
-        sink.state.lock().unwrap().bound = false;
+        sink.state.lock().bound = false;
     }
 }
 

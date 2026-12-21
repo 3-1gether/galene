@@ -4,7 +4,8 @@
 //! reports.
 
 use std::cmp::Ordering::{Greater, Less};
-use std::sync::Mutex;
+
+use parking_lot::Mutex;
 
 use crate::{compare, lock};
 
@@ -633,5 +634,5 @@ mod tests {
 
 #[cfg(test)]
 #[path = "../../../tests/galene/packetcache/packetcache_test.rs"]
-#[allow(clippy::manual_range_contains)] // the port keeps Go's comparisons
+#[allow(clippy::manual_range_contains, reason = "the port keeps Go's comparisons")]
 mod galene_packetcache_test;

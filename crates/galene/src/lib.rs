@@ -21,10 +21,11 @@ pub mod web;
 pub mod whip;
 
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use galene_ice::{Holder, IceServer};
+use parking_lot::Mutex;
 use serde_json::Value;
 use webrtc::peer_connection::RTCIceServer;
 
@@ -39,7 +40,15 @@ pub struct Server {
     pub ice: galene_ice::IceConfig,
     /// The ICE getters are async; sessions read this snapshot synchronously. Without the built-in
     /// TURN server, whose entry each holder gets with a credential of their own.
-    ice_cache: Mutex<(Vec<IceServer>, Value)>,
+    ice_cache: Mutex<IceCache>,
+}
+
+#[derive(Default)]
+struct IceCache {
+    /// For the server's own peer connections.
+    servers: Vec<IceServer>,
+    /// The RTCConfiguration for browsers.
+    browser: Value,
 }
 
 static SERVER: OnceLock<Server> = OnceLock::new();
@@ -84,7 +93,9 @@ pub fn app() -> &'static App {
     APP.get_or_init(App::default)
 }
 
-/// Sets the app, unless it is already set (also by a first [`app`] call): for tests; [`main`] sets it.
+/// Sets the app, for tests ([`main`] sets it). The first app set stays: a later call does nothing,
+/// and so does a call after the first [`app`], which sets Galène alone. So a test sets it before
+/// anything serves a request.
 pub fn set_app(app: App) {
     let _ = APP.set(app);
 }
@@ -109,7 +120,7 @@ impl Server {
 
     /// The ICE servers for `who`: the built-in TURN server's entry carries a credential of their own.
     pub fn ice_servers(&self, who: Holder) -> Vec<IceServer> {
-        let mut servers = self.ice_cache.lock().unwrap().0.clone();
+        let mut servers = self.ice_cache.lock().servers.clone();
         servers.extend(self.ice.turn_server().credential(who));
         servers
     }
@@ -119,7 +130,7 @@ impl Server {
     /// it has no username.
     pub fn browser_ice(&self, username: &str, id: &str) -> Value {
         let who = if username.is_empty() { Holder::Client(id) } else { Holder::User(username) };
-        let mut conf = self.ice_cache.lock().unwrap().1.clone();
+        let mut conf = self.ice_cache.lock().browser.clone();
         if let (Some(turn), Some(conf)) = (self.ice.turn_server().credential(who), conf.as_object_mut())
             && let Value::Array(servers) = conf.entry("iceServers").or_insert(Value::Array(vec![]))
         {
@@ -131,7 +142,7 @@ impl Server {
     async fn refresh_ice(&self) {
         let servers = self.ice.servers().await;
         let browser = self.ice.browser_configuration().await;
-        *self.ice_cache.lock().unwrap() = (servers, browser);
+        *self.ice_cache.lock() = IceCache { servers, browser };
     }
 }
 
@@ -305,7 +316,7 @@ impl log::Log for Logger {
             return;
         }
         let dropped = match r.target().split("::").next() {
-            Some("turn") => TURN_LINES.lock().unwrap().take(std::time::Instant::now()),
+            Some("turn") => TURN_LINES.lock().take(std::time::Instant::now()),
             _ => Some(0),
         };
         let Some(dropped) = dropped else { return };
@@ -326,19 +337,16 @@ pub fn main(app: App) {
     // thread's first allocation pins 2 MiB: 10 of an idle server's 12 MiB of heap on a Pi.
     // Done before the runtime starts its worker threads, which create those arenas.
     #[cfg(target_os = "linux")]
-    // SAFETY: PR_SET_THP_DISABLE only sets a flag on this process.
-    unsafe {
-        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
-    }
+    let _ = nix::sys::prctl::set_thp_disable(true);
     // The limit on open files, often 1024, raised as far as this process may: a call takes
     // dozens, and a server out of them can't answer anyone.
     #[cfg(target_os = "linux")]
-    // SAFETY: getrlimit and setrlimit only read and set this process's own limits.
-    unsafe {
-        let mut limit = std::mem::zeroed::<libc::rlimit>();
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < limit.rlim_max {
-            limit.rlim_cur = limit.rlim_max;
-            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+    {
+        use nix::sys::resource::{Resource, getrlimit, setrlimit};
+        if let Ok((soft, hard)) = getrlimit(Resource::RLIMIT_NOFILE)
+            && soft < hard
+        {
+            let _ = setrlimit(Resource::RLIMIT_NOFILE, hard, hard);
         }
     }
     tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime").block_on(run());
@@ -347,7 +355,7 @@ pub fn main(app: App) {
 async fn run() {
     let _ = log::set_logger(&Logger).map(|()| log::set_max_level(log::LevelFilter::Info));
     galene_config::throttle::enable(true);
-    #[allow(deprecated)] // the non-deprecated provider needs aws-lc; ring keeps the build C-free
+    #[allow(deprecated, reason = "the non-deprecated provider needs aws-lc; ring keeps the build C-free")]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let flags = match parse_flags(std::env::args().skip(1)) {
         Ok(f) => f,
@@ -379,7 +387,7 @@ async fn run() {
         insecure: flags.insecure,
         udp_range,
         ice,
-        ice_cache: Mutex::new((vec![], Value::Null)),
+        ice_cache: Mutex::default(),
         data_dir,
     };
     if SERVER.set(srv).is_err() {
@@ -476,7 +484,7 @@ pub fn init_test_server(insecure: bool, static_dir: &std::path::Path) {
         insecure,
         udp_range: None,
         ice: galene_ice::IceConfig::new(static_dir, "", false),
-        ice_cache: Mutex::new((vec![], Value::Null)),
+        ice_cache: Mutex::default(),
     });
 }
 
@@ -529,7 +537,7 @@ mod tests {
             insecure: true,
             udp_range: None,
             ice: galene_ice::IceConfig::new(dir.path(), &format!("127.0.0.1:{port}"), true),
-            ice_cache: Mutex::new((vec![], Value::Null)),
+            ice_cache: Mutex::default(),
         };
         srv.ice.update().await;
         srv.refresh_ice().await;

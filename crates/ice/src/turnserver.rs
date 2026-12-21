@@ -5,12 +5,13 @@ mod guard;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use parking_lot::Mutex as SyncMutex;
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -28,7 +29,7 @@ use webrtc_util::Conn;
 use webrtc_util::vnet::net::Net;
 
 use crate::{CredentialType, IceServer, rest_password};
-use guard::{Guard, Guarded};
+use guard::{Guard, Guarded, Transport};
 
 const REALM: &str = "galene.org";
 /// How long a credential lasts once handed out: a day, as Galène's hmac-sha1 ones. A relay given
@@ -66,7 +67,7 @@ pub struct TurnServer {
     address: String,
     running: Mutex<Option<Running>>,
     /// While it runs, whom it gives credentials and its URLs: read for each client that joins.
-    issuer: StdMutex<Option<(Arc<Issuer>, Vec<String>)>>,
+    issuer: SyncMutex<Option<(Arc<Issuer>, Vec<String>)>>,
     max_relays: usize,
 }
 
@@ -100,11 +101,11 @@ pub(crate) struct Issuer {
     /// The tags it gave credentials for, so that a made-up one costs a flood no hashing: `None`
     /// past `MAX_TAGS` (anonymous Galène users get a tag per client), when every username of the
     /// right form is hashed.
-    issued: StdMutex<Option<HashSet<String>>>,
+    issued: SyncMutex<Option<HashSet<String>>>,
     /// The expiry and key of each username it issued, so that a request costs one HMAC, its
     /// integrity's, not three: forgotten all at once past `MAX_TAGS`, when they are made again for
     /// each request until their holders are given new ones.
-    keys: StdMutex<HashMap<String, (u64, Vec<u8>)>>,
+    keys: SyncMutex<HashMap<String, (u64, Vec<u8>)>>,
 }
 
 /// Tags kept, about 5 MB, and usernames, about 8 MB.
@@ -118,7 +119,7 @@ impl Issuer {
         rng.fill(&mut secret).map_err(failed)?;
         let tags = hmac::Key::generate(hmac::HMAC_SHA256, &rng).map_err(failed)?;
         let secret = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &secret);
-        Ok(Issuer { secret, tags, issued: StdMutex::new(Some(HashSet::new())), keys: StdMutex::default() })
+        Ok(Issuer { secret, tags, issued: SyncMutex::new(Some(HashSet::new())), keys: SyncMutex::default() })
     }
 
     /// The tag of `who`: 16 bytes of a keyed hash, prefixed so that no client can be named as a
@@ -139,7 +140,7 @@ impl Issuer {
     pub(crate) fn issue(&self, who: Holder, expiry: u64) -> (String, String) {
         let tag = self.tag(who);
         let username = format!("{expiry}:{tag}");
-        let mut issued = self.issued.lock().unwrap();
+        let mut issued = self.issued.lock();
         if let Some(tags) = issued.as_mut()
             && !tags.contains(&tag)
         {
@@ -150,7 +151,7 @@ impl Issuer {
             }
         }
         let password = rest_password(&self.secret, &username);
-        let mut keys = self.keys.lock().unwrap();
+        let mut keys = self.keys.lock();
         if keys.len() >= MAX_TAGS {
             keys.clear();
         }
@@ -167,10 +168,10 @@ impl Issuer {
             && tag.len() == 22
             && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
         let expiry = expiry.parse().ok().filter(|_| well_formed)?;
-        if let Some(key) = self.keys.lock().unwrap().get(username) {
+        if let Some(key) = self.keys.lock().get(username) {
             return Some(key.clone());
         }
-        if self.issued.lock().unwrap().as_ref().is_some_and(|tags| !tags.contains(tag)) {
+        if self.issued.lock().as_ref().is_some_and(|tags| !tags.contains(tag)) {
             return None;
         }
         Some((expiry, generate_auth_key(username, REALM, &rest_password(&self.secret, username))))
@@ -189,7 +190,7 @@ impl TurnServer {
         TurnServer {
             address: address.to_owned(),
             running: Mutex::new(None),
-            issuer: StdMutex::new(None),
+            issuer: SyncMutex::new(None),
             max_relays: MAX_RELAYS,
         }
     }
@@ -224,8 +225,8 @@ impl TurnServer {
         };
         let own = listen.iter().map(|&(a, relay)| relay.unwrap_or(a).into()).collect();
         let guard = Arc::new(Guard::new(issuer.clone(), own, self.max_relays));
-        let guarded = |conn, listener, tcp| -> Arc<dyn Conn + Send + Sync> {
-            Arc::new(Guarded { conn, guard: guard.clone(), listener, tcp })
+        let guarded = |conn, listener, transport| -> Arc<dyn Conn + Send + Sync> {
+            Arc::new(Guarded { conn, guard: guard.clone(), listener, transport })
         };
         let relays = Arc::new(Semaphore::new(self.max_relays));
 
@@ -238,7 +239,7 @@ impl TurnServer {
             match UdpSocket::bind(s).await {
                 Ok(conn) => {
                     conn_configs.push(ConnConfig {
-                        conn: guarded(Arc::new(conn), conn_configs.len(), false),
+                        conn: guarded(Arc::new(conn), conn_configs.len(), Transport::Udp),
                         relay_addr_generator: own_only(relay_generator(a, relay), *advertised.ip(), relays.clone()),
                     });
                     urls.push(format!("turn:{advertised}"));
@@ -251,7 +252,7 @@ impl TurnServer {
                     let conn = TcpConn::new(listener, self.max_relays, Box::new(move |a| guard.keeps(i, a)))?;
                     tasks.push(conn.accept.abort_handle());
                     conn_configs.push(ConnConfig {
-                        conn: guarded(Arc::new(conn), conn_configs.len(), true),
+                        conn: guarded(Arc::new(conn), conn_configs.len(), Transport::Tcp),
                         relay_addr_generator: own_only(relay_generator(a, relay), *advertised.ip(), relays.clone()),
                     });
                     urls.push(format!("turn:{advertised}?transport=tcp"));
@@ -285,7 +286,7 @@ impl TurnServer {
         .await
         .map_err(io::Error::other)?;
 
-        *self.issuer.lock().unwrap() = Some((issuer, urls));
+        *self.issuer.lock() = Some((issuer, urls));
         *running = Some(Running { server, tasks });
         Ok(())
     }
@@ -296,7 +297,7 @@ impl TurnServer {
             return Ok(());
         };
         log::info!("Stopping built-in TURN server");
-        self.issuer.lock().unwrap().take();
+        self.issuer.lock().take();
         running.tasks.iter().for_each(AbortHandle::abort);
         running.server.close().await.map_err(io::Error::other)
     }
@@ -317,7 +318,7 @@ impl TurnServer {
     /// URL per listener (UDP then TCP, for each address) and a credential
     /// of their own that lasts a day; `None` if it is not running.
     pub fn credential(&self, who: Holder) -> Option<IceServer> {
-        let issuer = self.issuer.lock().unwrap();
+        let issuer = self.issuer.lock();
         let (issuer, urls) = issuer.as_ref()?;
         let (username, credential) = issuer.issue(who, unix_now() + CREDENTIAL_LIFETIME);
         Some(IceServer { urls: urls.clone(), username, credential, credential_type: CredentialType::Password })
@@ -544,7 +545,7 @@ struct TcpClient {
 }
 
 /// The TCP clients, by address.
-type Writers = Arc<StdMutex<BTreeMap<SocketAddr, TcpClient>>>;
+type Writers = Arc<SyncMutex<BTreeMap<SocketAddr, TcpClient>>>;
 /// Whether the TCP client at an address is kept when room is wanted.
 type Kept = Box<dyn Fn(SocketAddr) -> bool + Send + Sync>;
 
@@ -593,7 +594,7 @@ async fn accept_loop(
         tokio::select! {
             r = listener.accept() => match r {
                 Ok((stream, addr)) => {
-                    let mut clients = writers.lock().unwrap();
+                    let mut clients = writers.lock();
                     // else dropped, which closes it
                     if make_room(&mut clients, addr, max, &kept) {
                         let (queue, rx) = mpsc::channel(256);
@@ -655,7 +656,7 @@ async fn serve_tcp(
         _ = write => {}
         _ = read => {}
     }
-    writers.lock().unwrap().remove(&addr);
+    writers.lock().remove(&addr);
 }
 
 #[async_trait]
@@ -688,7 +689,7 @@ impl Conn for TcpConn {
     async fn send_to(&self, buf: &[u8], target: SocketAddr) -> webrtc_util::Result<usize> {
         // like UDP, drop rather than fail when the client has gone (an error would be logged for
         // each one that left), or block the server or queue without end when it is slow
-        let client = self.writers.lock().unwrap().get(&target).map(|c| (c.queue.clone(), c.room.clone()));
+        let client = self.writers.lock().get(&target).map(|c| (c.queue.clone(), c.room.clone()));
         let Some((writer, room)) = client else { return Ok(buf.len()) };
         let room = u32::try_from(buf.len()).ok().and_then(|n| room.try_acquire_many_owned(n).ok());
         if room.is_none_or(|room| writer.try_send((buf.to_vec(), room)).is_err()) {
@@ -891,7 +892,7 @@ mod tests {
         let at = "192.0.2.1:9".parse().unwrap();
         let (user, password) = issuer.issue(Holder::User("alice"), unix_now() + 60);
         assert_eq!(auth.auth_handle(&user, REALM, at).unwrap(), key(&user, &password));
-        assert_eq!(issuer.keys.lock().unwrap()[&user].1, key(&user, &password), "kept, made once");
+        assert_eq!(issuer.keys.lock()[&user].1, key(&user, &password), "kept, made once");
         assert!(auth.auth_handle(&user, "other.example", at).is_err());
         let (expired, _) = issuer.issue(Holder::User("alice"), unix_now());
         assert!(auth.auth_handle(&expired, REALM, at).is_err(), "expired");
@@ -910,7 +911,7 @@ mod tests {
             issuer.issue(Holder::Client(&i.to_string()), unix_now() + 60);
         }
         assert!(auth.auth_handle(&unknown, REALM, at).is_ok(), "past MAX_TAGS");
-        assert!(!issuer.keys.lock().unwrap().contains_key(&user), "forgotten past MAX_TAGS");
+        assert!(!issuer.keys.lock().contains_key(&user), "forgotten past MAX_TAGS");
         assert_eq!(auth.auth_handle(&user, REALM, at).unwrap(), key(&user, &password), "made again");
     }
 
@@ -921,7 +922,7 @@ mod tests {
         let ts = TurnServer::new(&format!("127.0.0.1:{port}"));
         ts.start().await.unwrap();
         let mut server = ts.credential(Holder::User("alice")).unwrap();
-        let issuer = ts.issuer.lock().unwrap().as_ref().unwrap().0.clone();
+        let issuer = ts.issuer.lock().as_ref().unwrap().0.clone();
         (server.username, server.credential) = issuer.issue(Holder::User("alice"), unix_now() + 2);
         let client = turn_client(Arc::new(UdpSocket::bind("127.0.0.2:0").await.unwrap()), &server, port).await;
         let relay = client.allocate().await.unwrap();
@@ -1051,10 +1052,10 @@ mod tests {
         client.write_all(&[0u8; 20]).await.unwrap(); // an empty STUN message: it is being served
         let mut buf = [0u8; 64];
         assert_eq!(conn.recv_from(&mut buf).await.unwrap().0, 20);
-        assert_eq!(conn.writers.lock().unwrap().len(), 1);
+        assert_eq!(conn.writers.lock().len(), 1);
         tokio::time::sleep(TCP_IDLE + Duration::from_secs(1)).await;
         assert_eq!(client.read(&mut buf).await.unwrap(), 0, "not closed by the server");
-        assert!(conn.writers.lock().unwrap().is_empty());
+        assert!(conn.writers.lock().is_empty());
     }
 
     /// An Allocate without credentials, 20 bytes, as in a flood.
@@ -1139,7 +1140,7 @@ mod tests {
             conn.send_to(&[9u8; 60_000], from).await.unwrap();
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let room = conn.writers.lock().unwrap()[&from].room.clone();
+        let room = conn.writers.lock()[&from].room.clone();
         assert!(room.available_permits() < TCP_QUEUE, "nothing queued");
         let mut got = 0;
         while let Ok(Ok(n @ 1..)) = tokio::time::timeout(Duration::from_secs(1), client.read(&mut buf)).await {
@@ -1157,9 +1158,9 @@ mod tests {
     async fn tcp_clients_without_relays_make_room() {
         let listener = tcp_listener(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
-        let relays = Arc::new(StdMutex::new(HashSet::new()));
+        let relays = Arc::new(SyncMutex::new(HashSet::new()));
         let kept = relays.clone();
-        let conn = TcpConn::new(listener, 100, Box::new(move |a| kept.lock().unwrap().contains(&a))).unwrap();
+        let conn = TcpConn::new(listener, 100, Box::new(move |a| kept.lock().contains(&a))).unwrap();
         // the address of the next client served, which sent a frame
         let served = async || {
             let next = tokio::time::timeout(Duration::from_secs(5), conn.recv_from(&mut [0u8; 64])).await;
@@ -1183,7 +1184,7 @@ mod tests {
             assert_eq!(served().await, mallory.last().unwrap().local_addr().unwrap());
         }
         assert!(closed(&mut connect(30).await).await, "one more without a relay");
-        relays.lock().unwrap().insert(mallory[1].local_addr().unwrap());
+        relays.lock().insert(mallory[1].local_addr().unwrap());
         mallory.push(connect(30).await);
         assert_eq!(served().await, mallory.last().unwrap().local_addr().unwrap());
         // the rest of the hundred, from others
@@ -1196,9 +1197,9 @@ mod tests {
         let alice = connect(10).await;
         assert_eq!(served().await, alice.local_addr().unwrap());
         assert!(closed(&mut mallory[0]).await);
-        assert_eq!(conn.writers.lock().unwrap().len(), 100);
+        assert_eq!(conn.writers.lock().len(), 100);
         // with all holding relays, none does
-        relays.lock().unwrap().extend(conn.writers.lock().unwrap().keys().copied());
+        relays.lock().extend(conn.writers.lock().keys().copied());
         assert!(closed(&mut connect(11).await).await);
     }
 

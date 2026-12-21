@@ -2,6 +2,7 @@
 //! authorisation code of `group/group.go`.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -273,6 +274,10 @@ pub struct ClientCredentials {
     pub password: String,
     /// A stateful or JWT token; empty if none.
     pub token: String,
+    /// The address they came from, which wrong passwords count against
+    /// ([`throttle`](crate::throttle)); `None` when unknown: then they
+    /// count for everyone.
+    pub sender: Option<IpAddr>,
 }
 
 /// Go's `path.Clean("/" + name)`.
@@ -388,7 +393,7 @@ impl Description {
             .as_ref()
             .ok_or_else(|| Error::other("username not provided"))?;
         if let Some(u) = self.users.as_ref().and_then(|u| u.get(username)) {
-            return if crate::throttle::matches(group, username, &u.password, &creds.password)? {
+            return if crate::throttle::matches(group, username, &u.password, &creds.password, creds.sender)? {
                 Ok(&u.permissions)
             } else {
                 Err(NotAuthorised::BadPassword.into())
@@ -396,7 +401,10 @@ impl Description {
         }
         // The wildcard password, whatever the username: guesses count as one account's.
         match &self.wildcard_user {
-            Some(w) if crate::throttle::matches(group, "*", &w.password, &creds.password).unwrap_or(false) => {
+            Some(w)
+                if crate::throttle::matches(group, "*", &w.password, &creds.password, creds.sender)
+                    .unwrap_or(false) =>
+            {
                 Ok(&w.permissions)
             }
             _ => Err(NotAuthorised::NoSuchUsername.into()),

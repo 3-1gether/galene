@@ -1,5 +1,7 @@
 //! Builds files from synthetic RTP and checks their structure.
 
+#![allow(clippy::unwrap_used, reason = "test helpers")]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

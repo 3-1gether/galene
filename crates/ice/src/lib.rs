@@ -13,11 +13,12 @@ mod turnserver;
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use parking_lot::Mutex;
 use ring::hmac;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -168,15 +169,15 @@ fn rest_password(secret: &hmac::Key, username: &str) -> String {
     STANDARD.encode(hmac::sign(secret, username.as_bytes()).as_ref())
 }
 
-/// Reads the ICE servers file.  The boolean is false if the file doesn't
-/// exist, in which case the built-in TURN server is used by default.
-fn read_servers(filename: &Path) -> (Vec<Server>, bool) {
+/// Reads the ICE servers file; `None` if it doesn't exist, in which case
+/// the built-in TURN server is used by default.
+fn read_servers(filename: &Path) -> Option<Vec<Server>> {
     let data = match std::fs::read(filename) {
         Ok(data) => data,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return (vec![], false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
         Err(e) => {
             log::warn!("Open {}: {e}", filename.display());
-            return (vec![], true);
+            return Some(vec![]);
         }
     };
     let servers: Vec<FileServer> = serde_json::from_slice(&data).unwrap_or_else(|e| {
@@ -191,7 +192,7 @@ fn read_servers(filename: &Path) -> (Vec<Server>, bool) {
                 .ok()
         })
         .collect();
-    (servers, true)
+    Some(servers)
 }
 
 /// The servers from the file.
@@ -242,20 +243,20 @@ impl IceConfig {
 
     async fn reload(&self) -> Arc<Configuration> {
         let now = Instant::now();
-        let (servers, found) = read_servers(&self.0.filename);
-        if let Err(e) = self.0.turn.start_stop(!found).await {
+        let servers = read_servers(&self.0.filename);
+        if let Err(e) = self.0.turn.start_stop(servers.is_none()).await {
             log::warn!("TURN: {e}");
         }
         let conf = Arc::new(Configuration {
-            servers,
+            servers: servers.unwrap_or_default(),
             timestamp: now,
         });
-        *self.0.conf.lock().unwrap() = Some(conf.clone());
+        *self.0.conf.lock() = Some(conf.clone());
         conf
     }
 
     async fn configuration(&self) -> Arc<Configuration> {
-        let conf = self.0.conf.lock().unwrap().clone();
+        let conf = self.0.conf.lock().clone();
         match conf {
             Some(c) if c.timestamp.elapsed() <= Duration::from_secs(120) => c,
             Some(c) if c.timestamp.elapsed() <= Duration::from_secs(300) => {

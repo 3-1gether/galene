@@ -15,3 +15,6 @@ rtc-rtp = "0.21.3"
 [dev-dependencies]
 # rtptime, as imported by Galène's diskwriter_test.go
 galene-rtputil.workspace = true
+
+[lints]
+workspace = true

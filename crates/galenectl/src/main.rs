@@ -232,16 +232,15 @@ impl Ctl {
         join_url(&self.server, elems).unwrap_or_else(|e| fatal(format!("Build URL: {e}")))
     }
 
-    fn user_url(&self, wildcard: bool, group: &str, user: &str, password: bool) -> String {
+    /// The user's URL, with `under` (`.password`) after it.
+    fn user_url(&self, wildcard: bool, group: &str, user: &str, under: &[&str]) -> String {
         let mut e = vec![GROUPS, group];
         if wildcard {
             e.push(".wildcard-user");
         } else {
             e.extend([".users", user]);
         }
-        if password {
-            e.push(".password");
-        }
+        e.extend(under);
         self.url(&e)
     }
 
@@ -531,7 +530,7 @@ fn set_password_cmd(ctl: &Ctl, name: &str, args: &[String]) {
     need_group(&group);
     need_user(wildcard, &user);
     let pw = password_from_flags(&fs);
-    let u = ctl.user_url(wildcard, &group, &user, true);
+    let u = ctl.user_url(wildcard, &group, &user, &[".password"]);
     ctl.put_json(&u, &pw, true)
         .unwrap_or_else(|e| fatal(format!("Set password: {e}")));
 }
@@ -546,7 +545,7 @@ fn delete_password_cmd(ctl: &Ctl, name: &str, args: &[String]) {
     let (group, user, wildcard) = (fs.str("group"), fs.str("user"), fs.bool("wildcard"));
     need_group(&group);
     need_user(wildcard, &user);
-    let u = ctl.user_url(wildcard, &group, &user, true);
+    let u = ctl.user_url(wildcard, &group, &user, &[".password"]);
     ctl.delete_value(&u)
         .unwrap_or_else(|e| fatal(format!("Delete password: {e}")));
 }
@@ -691,7 +690,7 @@ fn create_user_cmd(ctl: &Ctl, name: &str, args: &[String]) {
     need_group(&group);
     need_user(wildcard, &user);
     let perms = permissions_flag(&fs, false);
-    let u = ctl.user_url(wildcard, &group, &user, false);
+    let u = ctl.user_url(wildcard, &group, &user, &[]);
     let mut data = stdin_json(fs.bool("json"));
     // command line overrides template.  If neither, default to "present".
     if let Some(p) = perms {
@@ -717,7 +716,7 @@ fn update_user_cmd(ctl: &Ctl, name: &str, args: &[String]) {
         fs.bool("wildcard"),
         &fs.str("group"),
         &fs.str("user"),
-        false,
+        &[],
     );
     let perms = permissions_flag(&fs, false);
     ctl.update_json(&u, |m| {
@@ -735,7 +734,7 @@ fn delete_user_cmd(ctl: &Ctl, name: &str, args: &[String]) {
     let (group, user, wildcard) = (fs.str("group"), fs.str("user"), fs.bool("wildcard"));
     need_group(&group);
     need_user(wildcard, &user);
-    ctl.delete_value(&ctl.user_url(wildcard, &group, &user, false))
+    ctl.delete_value(&ctl.user_url(wildcard, &group, &user, &[]))
         .unwrap_or_else(|e| fatal(format!("Delete user: {e}")));
 }
 

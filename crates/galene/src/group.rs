@@ -1,10 +1,11 @@
 //! Groups in memory (group/group.go): membership, locking, chat history, status.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock};
 use std::time::{Instant, SystemTime};
 
+use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -24,6 +25,23 @@ pub enum JoinError {
     Protocol(String),
     Internal(String),
 }
+
+impl std::fmt::Display for JoinError {
+    /// The message for the client, as Go's error text.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            JoinError::NotFound => f.write_str("group does not exist"),
+            JoinError::NeedUsername(m)
+            | JoinError::DuplicateUsername(m)
+            | JoinError::NotAuthorised(m)
+            | JoinError::User(m)
+            | JoinError::Protocol(m)
+            | JoinError::Internal(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for JoinError {}
 
 /// Anything that can sit in a group: browsers, the disk recorder, WHIP publishers.
 pub trait Client: std::any::Any + Send + Sync + 'static {
@@ -98,7 +116,7 @@ struct Inner {
     description: Arc<Desc>,
     locked: Option<String>,
     clients: Vec<Arc<dyn Client>>,
-    history: Vec<ChatEntry>,
+    history: VecDeque<ChatEntry>,
     timestamp: Instant,
     data: Map<String, Value>,
 }
@@ -113,7 +131,7 @@ impl Group {
                 description,
                 locked: None,
                 clients: vec![],
-                history: vec![],
+                history: VecDeque::new(),
                 timestamp: Instant::now(),
                 data: Map::new(),
             }),
@@ -121,17 +139,19 @@ impl Group {
     }
 
     pub fn description(&self) -> Arc<Desc> {
-        self.inner.lock().unwrap().description.clone()
+        self.inner.lock().description.clone()
     }
 
     pub fn locked(&self) -> Option<String> {
-        self.inner.lock().unwrap().locked.clone()
+        self.inner.lock().locked.clone()
     }
 
-    pub fn set_locked(&self, locked: bool, message: &str) {
+    /// Locks the group with `message` for those it refuses (an empty one: the default), or unlocks
+    /// it with `None`.
+    pub fn set_locked(&self, locked: Option<&str>) {
         let clients = {
-            let mut inner = self.inner.lock().unwrap();
-            inner.locked = locked.then(|| message.to_owned());
+            let mut inner = self.inner.lock();
+            inner.locked = locked.map(str::to_owned);
             inner.clients.clone()
         };
         for c in clients {
@@ -140,12 +160,12 @@ impl Group {
     }
 
     pub fn data(&self) -> Map<String, Value> {
-        self.inner.lock().unwrap().data.clone()
+        self.inner.lock().data.clone()
     }
 
     pub fn update_data(&self, d: Map<String, Value>) {
         let clients = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock();
             for (k, v) in d {
                 if v.is_null() {
                     inner.data.remove(&k);
@@ -161,16 +181,16 @@ impl Group {
     }
 
     pub fn client_count(&self) -> usize {
-        self.inner.lock().unwrap().clients.len()
+        self.inner.lock().clients.len()
     }
 
     pub fn get_clients(&self, except: Option<&str>) -> Vec<Arc<dyn Client>> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         inner.clients.iter().filter(|c| Some(c.id().as_str()) != except).cloned().collect()
     }
 
     pub fn get_client(&self, id: &str) -> Option<Arc<dyn Client>> {
-        self.inner.lock().unwrap().clients.iter().find(|c| c.id() == id).cloned()
+        self.inner.lock().clients.iter().find(|c| c.id() == id).cloned()
     }
 
     pub fn user_exists(&self, username: &str) -> bool {
@@ -178,14 +198,14 @@ impl Group {
     }
 
     fn may_expire(&self) -> bool {
-        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let inner = self.inner.lock();
         !inner.description.public
             && inner.clients.is_empty()
             && inner.timestamp.elapsed() > inner.description.max_history_age()
     }
 
     pub fn clear_chat_history(&self, id: &str, user_id: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         if id.is_empty() && user_id.is_empty() {
             inner.history.clear();
         } else {
@@ -198,16 +218,16 @@ impl Group {
         if entry_size(&entry) > MAX_CHAT_HISTORY_BYTES {
             return;
         }
-        let mut inner = self.inner.lock().unwrap();
-        inner.history.push(entry);
+        let mut inner = self.inner.lock();
+        inner.history.push_back(entry);
         let mut total: usize = inner.history.iter().map(entry_size).sum();
         while inner.history.len() > MAX_CHAT_HISTORY || total > MAX_CHAT_HISTORY_BYTES {
-            total -= entry_size(&inner.history.remove(0));
+            total -= inner.history.pop_front().as_ref().map_or(0, entry_size);
         }
     }
 
     pub fn chat_history(&self) -> Vec<ChatEntry> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         let age = inner.description.max_history_age();
         let now = SystemTime::now();
         let keep_from = inner
@@ -216,12 +236,13 @@ impl Group {
             .position(|e| now.duration_since(e.time).unwrap_or_default() <= age)
             .unwrap_or(inner.history.len());
         inner.history.drain(..keep_from);
-        inner.history.clone()
+        inner.history.iter().cloned().collect()
     }
 
-    /// The group's status (Group.Status in Go). `base` is the server's external URL; without
-    /// it, location and endpoint are omitted.
-    pub fn status(&self, authentified: bool, base: Option<&BaseUrl>) -> Value {
+    /// The group's status (Group.Status in Go), for `whom`. `base` is the server's external URL;
+    /// without it, location and endpoint are omitted.
+    pub fn status(&self, whom: StatusFor, base: Option<&BaseUrl>) -> Value {
+        let authentified = whom == StatusFor::Member;
         let desc = self.description();
         let mut s = Map::new();
         s.insert("name".into(), json!(self.name));
@@ -266,6 +287,15 @@ impl Group {
     }
 }
 
+/// Whom a group's status is for (`authentified` in Go).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StatusFor {
+    /// Anyone who asks: what a public group shows.
+    Anyone,
+    /// A client in the group.
+    Member,
+}
+
 /// Group names: no leading/trailing slash, no "." or ".." components, no backslash.
 pub fn valid_group_name(name: &str) -> bool {
     !name.is_empty()
@@ -279,8 +309,8 @@ pub fn add(name: &str, desc: Option<Arc<Desc>>) -> Result<Arc<Group>, JoinError>
     if !valid_group_name(name) {
         return Err(JoinError::User("illegal group name".into()));
     }
-    let (g, notify) = {
-        let mut groups = GROUPS.lock().unwrap();
+    let (g, notify, kick) = {
+        let mut groups = GROUPS.lock();
         let g = match groups.get(name) {
             Some(g) => g.clone(),
             None => {
@@ -293,8 +323,7 @@ pub fn add(name: &str, desc: Option<Arc<Desc>>) -> Result<Arc<Group>, JoinError>
                 g
             }
         };
-        // A group's poisoned lock mustn't poison GROUPS too, and so every join.
-        let mut inner = g.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut inner = g.inner.lock();
         let mut notify = false;
         if let Some(d) = desc {
             if !Arc::ptr_eq(&d, &inner.description) && *d != *inner.description {
@@ -315,19 +344,20 @@ pub fn add(name: &str, desc: Option<Arc<Desc>>) -> Result<Arc<Group>, JoinError>
                 }
             }
         }
-        auto_lock_kick(&g.name, &mut inner);
+        let kick = auto_lock_kick(&g.name, &mut inner);
         let notify = if notify { inner.clients.clone() } else { vec![] };
         drop(inner);
-        (g, notify)
+        (g, notify, kick)
     };
     for c in notify {
         c.joined(name, "change");
     }
+    kick_all(kick);
     Ok(g)
 }
 
 pub fn get(name: &str) -> Option<Arc<Group>> {
-    GROUPS.lock().unwrap().get(name).cloned()
+    GROUPS.lock().get(name).cloned()
 }
 
 /// The group as `add` gives it, except that one not running yet isn't kept: for requests that
@@ -344,16 +374,16 @@ pub fn peek(name: &str) -> Result<Arc<Group>, JoinError> {
 }
 
 pub fn get_names() -> Vec<String> {
-    GROUPS.lock().unwrap().keys().cloned().collect()
+    GROUPS.lock().keys().cloned().collect()
 }
 
 pub fn all() -> Vec<Arc<Group>> {
-    GROUPS.lock().unwrap().values().cloned().collect()
+    GROUPS.lock().values().cloned().collect()
 }
 
 fn delete(name: &str) -> bool {
-    let mut groups = GROUPS.lock().unwrap();
-    let empty = groups.get(name).is_some_and(|g| g.inner.lock().unwrap_or_else(PoisonError::into_inner).clients.is_empty());
+    let mut groups = GROUPS.lock();
+    let empty = groups.get(name).is_some_and(|g| g.inner.lock().clients.is_empty());
     if empty {
         groups.remove(name);
     }
@@ -383,18 +413,14 @@ fn join(g: Arc<Group>, c: Arc<dyn Client>, creds: Option<Creds>) -> Result<Arc<G
     // A user's clients count in all the groups of a description file: a group and its
     // auto-subgroups, which its users may open as they like.
     let desc = g.description();
-    // A panic elsewhere, that poisoned a lock, mustn't stop the joins to every other group.
-    let serial = (desc.max_clients_per_user > 0).then(|| PER_USER_JOINS.lock().unwrap_or_else(PoisonError::into_inner));
-    fn peek(o: &Group) -> std::sync::MutexGuard<'_, Inner> {
-        o.inner.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+    let serial = (desc.max_clients_per_user > 0).then(|| PER_USER_JOINS.lock());
     let family: Vec<_> = if serial.is_some() {
-        all().into_iter().filter(|o| !Arc::ptr_eq(o, &g) && peek(o).description.file_name == desc.file_name).collect()
+        all().into_iter().filter(|o| !Arc::ptr_eq(o, &g) && o.inner.lock().description.file_name == desc.file_name).collect()
     } else {
         vec![]
     };
     let (me, others) = {
-        let mut inner = g.inner.lock().unwrap();
+        let mut inner = g.inner.lock();
         if let Some(creds) = creds {
             let (username, perms) = config::get_permission(&inner.description, &g.name, &creds)?;
             c.init(username, perms.clone());
@@ -423,7 +449,7 @@ fn join(g: Arc<Group>, c: Arc<dyn Client>, creds: Option<Creds>) -> Result<Arc<G
                 let (per_user, username) = (inner.description.max_clients_per_user, c.username());
                 let theirs = |clients: &[Arc<dyn Client>]| clients.iter().filter(|cc| cc.username() == username).count();
                 // Copied first, as get_clients does: another group's lock isn't held while counting.
-                let elsewhere = || family.iter().map(|o| peek(o).clients.clone()).map(|cs| theirs(&cs)).sum::<usize>();
+                let elsewhere = || family.iter().map(|o| o.inner.lock().clients.clone()).map(|cs| theirs(&cs)).sum::<usize>();
                 if per_user > 0 && !username.is_empty() && (theirs(&inner.clients) + elsewhere()) as i64 >= per_user {
                     return Err(JoinError::User("too many connections".into()));
                 }
@@ -455,7 +481,7 @@ fn join(g: Arc<Group>, c: Arc<dyn Client>, creds: Option<Creds>) -> Result<Arc<G
 pub fn del_client(g: &Arc<Group>, c: &dyn Client) {
     let id = c.id();
     let clients = {
-        let mut inner = g.inner.lock().unwrap();
+        let mut inner = g.inner.lock();
         let Some(i) = inner.clients.iter().position(|cc| cc.id() == id) else { return };
         inner.clients.remove(i);
         inner.timestamp = Instant::now();
@@ -466,17 +492,20 @@ pub fn del_client(g: &Arc<Group>, c: &dyn Client) {
     for cc in clients {
         cc.push_client(&g.name, "delete", &id, &username, &[], &Map::new());
     }
-    let mut inner = g.inner.lock().unwrap();
-    auto_lock_kick(&g.name, &mut inner);
+    let kick = auto_lock_kick(&g.name, &mut g.inner.lock());
+    kick_all(kick);
 }
 
-fn auto_lock_kick(name: &str, inner: &mut Inner) {
+/// Locks a group left without operators if its description says so; returns the clients to kick
+/// if it says that, to be kicked once its lock is released (a kick may leave the group).
+#[must_use]
+fn auto_lock_kick(name: &str, inner: &mut Inner) -> Vec<Arc<dyn Client>> {
     let desc = &inner.description;
     if !(desc.autolock && inner.locked.is_none()) && !desc.autokick {
-        return;
+        return vec![];
     }
     if inner.clients.iter().any(|c| c.permissions().iter().any(|p| p == "op")) {
-        return;
+        return vec![];
     }
     if desc.autolock && inner.locked.is_none() {
         inner.locked = Some("this group is locked".into());
@@ -484,13 +513,12 @@ fn auto_lock_kick(name: &str, inner: &mut Inner) {
             c.joined(name, "change");
         }
     }
-    if desc.autokick {
-        let clients = inner.clients.clone();
-        tokio::spawn(async move {
-            for c in clients {
-                c.kick("", None, "there are no operators in this group");
-            }
-        });
+    if desc.autokick { inner.clients.clone() } else { vec![] }
+}
+
+fn kick_all(clients: Vec<Arc<dyn Client>>) {
+    for c in clients {
+        c.kick("", None, "there are no operators in this group");
     }
 }
 
@@ -518,7 +546,7 @@ pub fn subgroups(parent: &str) -> Vec<SubGroup> {
 pub fn public(base: Option<&BaseUrl>) -> Vec<Value> {
     let mut gs: Vec<_> = all().into_iter().filter(|g| g.description().public).collect();
     gs.sort_by(|a, b| a.name.cmp(&b.name));
-    gs.iter().map(|g| g.status(false, base)).collect()
+    gs.iter().map(|g| g.status(StatusFor::Anyone, base)).collect()
 }
 
 /// Periodic refresh (Update in Go): expire idle groups, reload descriptions, and load
@@ -538,7 +566,7 @@ pub fn update() {
 /// Locks every group and kicks everyone out.
 pub fn shutdown(message: &str) {
     for g in all() {
-        g.set_locked(true, message);
+        g.set_locked(Some(message));
         for c in g.get_clients(None) {
             c.kick("", None, message);
         }
@@ -548,6 +576,13 @@ pub fn shutdown(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_errors_read_as_go_sends_them() {
+        assert_eq!(JoinError::User("too many users".into()).to_string(), "too many users");
+        assert_eq!(JoinError::NotAuthorised("not authorised: bad password".into()).to_string(), "not authorised: bad password");
+        assert_eq!(JoinError::NotFound.to_string(), "group does not exist");
+    }
 
     #[test]
     fn group_names() {
@@ -567,7 +602,7 @@ mod tests {
             self.0.clone()
         }
         fn username(&self) -> String {
-            self.1.lock().unwrap().clone()
+            self.1.lock().clone()
         }
         fn permissions(&self) -> Vec<String> {
             vec![]
@@ -576,7 +611,7 @@ mod tests {
             Map::new()
         }
         fn init(&self, username: String, _: Vec<String>) {
-            *self.1.lock().unwrap() = username;
+            *self.1.lock() = username;
         }
         fn push_client(&self, _: &str, _: &str, _: &str, _: &str, _: &[String], _: &Map<String, Value>) {}
         fn push_conn(&self, _: &Arc<Group>, _: &str, _: Option<Arc<UpConn>>, _: Vec<Arc<UpTrack>>, _: &str) {}
@@ -615,13 +650,13 @@ mod tests {
         // One that leaves makes room.
         del_client(&u1.0, &*u1.1);
         joined.push(join("rooms/c", "c12", "u").unwrap());
-        // A panic that poisoned another group's lock, and the joins' own, stops no other join, nor
+        // A panic while holding another group's lock, and the joins' own, stops no other join, nor
         // the refresh or removal of that group.
         let p = add("rooms/p", None).unwrap();
         let q = p.clone();
         let _ = std::thread::spawn(move || {
-            let _locks = (p.inner.lock().unwrap(), PER_USER_JOINS.lock().unwrap());
-            panic!("poisoning both locks, as a bug would");
+            let _locks = (p.inner.lock(), PER_USER_JOINS.lock());
+            panic!("holding both locks, as a bug would");
         })
         .join();
         joined.push(join("rooms/c", "c13", "v").unwrap());
@@ -656,6 +691,20 @@ mod tests {
         assert_eq!(said(), [y()]);
         say(json!(vec![0; 300]));
         assert_eq!(said(), [y(), json!(vec![0; 300])]);
+    }
+}
+
+/// The ported group_test locks GROUPS as Go's does a mutex, through std's API:
+/// `GROUPS.lock().unwrap()`.
+#[cfg(test)]
+trait Unwrap {
+    fn unwrap(self) -> Self;
+}
+
+#[cfg(test)]
+impl<T> Unwrap for parking_lot::MutexGuard<'_, T> {
+    fn unwrap(self) -> Self {
+        self
     }
 }
 

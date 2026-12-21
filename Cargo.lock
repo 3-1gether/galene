@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "galene"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "aes 0.9.4",
  "async-trait",
@@ -986,9 +986,10 @@ dependencies = [
  "galene-ice",
  "galene-rtputil",
  "jiff",
- "libc",
  "log",
  "mime_guess",
+ "nix",
+ "parking_lot",
  "rand 0.10.5",
  "rcgen",
  "rtc",
@@ -1007,7 +1008,7 @@ dependencies = [
 
 [[package]]
 name = "galene-config"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "bcrypt",
@@ -1015,6 +1016,7 @@ dependencies = [
  "hmac 0.13.0",
  "log",
  "p256",
+ "parking_lot",
  "pbkdf2",
  "rand 0.10.5",
  "rsa",
@@ -1029,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "galene-diskwriter"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "galene-rtputil",
@@ -1039,11 +1041,12 @@ dependencies = [
 
 [[package]]
 name = "galene-ice"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
  "log",
+ "parking_lot",
  "ring",
  "serde",
  "serde_json",
@@ -1056,17 +1059,21 @@ dependencies = [
 
 [[package]]
 name = "galene-rtputil"
-version = "0.2.2"
+version = "0.3.0"
+dependencies = [
+ "parking_lot",
+]
 
 [[package]]
 name = "galenectl"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "bcrypt",
  "galene-config",
  "getrandom 0.4.4",
  "jiff",
+ "parking_lot",
  "pbkdf2",
  "rpassword",
  "serde",

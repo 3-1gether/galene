@@ -19,7 +19,8 @@ pub mod packetmap;
 pub mod rtptime;
 
 use std::cmp::Ordering;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use parking_lot::{Mutex, MutexGuard};
 
 /// Compares two sequence numbers modulo 2^16.
 fn compare(s1: u16, s2: u16) -> Ordering {
@@ -32,9 +33,9 @@ fn compare(s1: u16, s2: u16) -> Ordering {
     }
 }
 
-/// Locks a mutex; our critical sections never panic, so poisoning is ignored.
+/// Locks a mutex, as the ported tests do too.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
+    m.lock()
 }
 
 #[cfg(test)]

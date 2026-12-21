@@ -13,6 +13,7 @@ hex = "0.4.3"
 hmac = "0.13.0"
 log = "0.4.35"
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "std"] }
+parking_lot.workspace = true
 pbkdf2 = "0.13.0"
 rand = "0.10.5"
 rsa = { version = "0.10.0", default-features = false, features = ["std", "pkcs1v15"] }
@@ -25,3 +26,6 @@ time = { version = "0.3.55", features = ["serde", "formatting", "parsing"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints]
+workspace = true

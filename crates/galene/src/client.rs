@@ -1,18 +1,20 @@
 //! A browser speaking Galène's protocol over WebSocket (rtpconn/webclient.go).
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket};
 use futures_util::{SinkExt, StreamExt};
+use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use crate::config::Creds;
-use crate::group::{self, ChatEntry, Client, Group, JoinError};
+use crate::group::{self, ChatEntry, Client, Group, JoinError, StatusFor};
 use crate::media::{DownConn, EventSink, Negotiation, PcEvent, UpConn, UpTrack, new_up_conn};
 use crate::protocol::{Message, PROTOCOL_VERSION, now, random_id};
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
@@ -41,6 +43,33 @@ const MAX_NAME_LEN: usize = 256;
 /// not that slowly, would have the server keep all it's sent for as long as it stayed. A join's
 /// burst is far less. Go's queue takes 100 messages, then makes their senders wait.
 const MAX_QUEUED: usize = 4 << 20;
+
+/// Why a stream couldn't be set up, as the client is told: our refusal, or WebRTC's error.
+enum StreamError {
+    Refused(&'static str),
+    WebRtc(webrtc::error::Error),
+}
+
+impl std::fmt::Display for StreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StreamError::Refused(m) => f.write_str(m),
+            StreamError::WebRtc(e) => e.fmt(f),
+        }
+    }
+}
+
+impl From<&'static str> for StreamError {
+    fn from(m: &'static str) -> Self {
+        StreamError::Refused(m)
+    }
+}
+
+impl From<webrtc::error::Error> for StreamError {
+    fn from(e: webrtc::error::Error) -> Self {
+        StreamError::WebRtc(e)
+    }
+}
 
 enum Out {
     Text(String),
@@ -119,13 +148,32 @@ impl WebClient {
         }
     }
     fn has(&self, perm: &str) -> bool {
-        self.state.lock().unwrap().permissions.iter().any(|p| p == perm)
+        self.state.lock().permissions.iter().any(|p| p == perm)
     }
     fn group(&self) -> Option<Arc<Group>> {
-        self.state.lock().unwrap().group.clone()
+        self.state.lock().group.clone()
     }
     fn action(&self, a: Action) {
         let _ = self.actions.send(a);
+    }
+    fn pc_config(&self) -> crate::media::PcConfig {
+        let group = self.group();
+        let mut codecs = group.as_ref().map(|g| g.description().codecs.clone()).unwrap_or_default();
+        if codecs.is_empty()
+            && let Some(g) = &group
+        {
+            codecs = (crate::app().codecs)(&g.name);
+        }
+        crate::server().pc_config(codecs)
+    }
+    fn sink(self: &Arc<Self>) -> EventSink {
+        let client = self.clone();
+        Arc::new(move |e| match e {
+            PcEvent::Ice { id, candidate } => {
+                client.write(&Message { id, candidate: Some(candidate), ..Message::new("ice") });
+            }
+            PcEvent::Failed { id } => client.action(Action::ConnFailed(id)),
+        })
     }
 }
 
@@ -144,19 +192,19 @@ impl Client for WebClient {
         self.id.clone()
     }
     fn username(&self) -> String {
-        self.state.lock().unwrap().username.clone()
+        self.state.lock().username.clone()
     }
     fn permissions(&self) -> Vec<String> {
-        self.state.lock().unwrap().permissions.clone()
+        self.state.lock().permissions.clone()
     }
     fn data(&self) -> Map<String, Value> {
-        self.state.lock().unwrap().data.clone()
+        self.state.lock().data.clone()
     }
     fn addr(&self) -> Option<SocketAddr> {
         Some(self.addr)
     }
     fn init(&self, username: String, permissions: Vec<String>) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock();
         s.username = username;
         s.permissions = permissions;
     }
@@ -361,30 +409,9 @@ impl Session {
         }
     }
 
-    fn pc_config(&self) -> crate::media::PcConfig {
-        let group = self.client.group();
-        let mut codecs = group.as_ref().map(|g| g.description().codecs.clone()).unwrap_or_default();
-        if codecs.is_empty()
-            && let Some(g) = &group
-        {
-            codecs = (crate::app().codecs)(&g.name);
-        }
-        crate::server().pc_config(codecs)
-    }
-
-    fn sink(&self) -> EventSink {
-        let client = self.client.clone();
-        Arc::new(move |e| match e {
-            PcEvent::Ice { id, candidate } => {
-                client.write(&Message { id, candidate: Some(candidate), ..Message::new("ice") });
-            }
-            PcEvent::Failed { id } => client.action(Action::ConnFailed(id)),
-        })
-    }
-
     // ---------- streams ----------
 
-    async fn got_offer(&mut self, id: &str, label: &str, sdp: String, replace: &str) -> Result<(), String> {
+    async fn got_offer(&mut self, id: &str, label: &str, sdp: String, replace: &str) -> Result<(), StreamError> {
         if id.len() > MAX_NAME_LEN || label.len() > MAX_NAME_LEN {
             return Err("stream id or label too long".into());
         }
@@ -392,7 +419,7 @@ impl Session {
             return Err("adding duplicate connection".into());
         }
         let answer = if let Some(up) = self.up.get(id).cloned() {
-            up.renegotiate(sdp).await.map_err(|e| e.to_string())?
+            up.renegotiate(sdp).await?
         } else {
             let g = self.client.group().ok_or("join a group first")?;
             // Not counting the one this offer replaces.
@@ -402,15 +429,13 @@ impl Session {
             }
             let me = self.client.id.clone();
             let on_push = Box::new(move |up: &Arc<UpConn>| {
-                let replace = up.replace(true);
+                let replace = up.take_replace();
                 for c in g.get_clients(Some(&me)) {
                     c.push_conn(&g, &up.id, Some(up.clone()), up.tracks(), &replace);
                 }
             });
             let username = self.client.username();
-            let (up, answer) = new_up_conn(&self.pc_config(), id, label, &self.client.id, &username, sdp, self.sink(), on_push)
-                .await
-                .map_err(|e| e.to_string())?;
+            let (up, answer) = new_up_conn(&self.client.pc_config(), id, label, &self.client.id, &username, sdp, self.client.sink(), on_push).await?;
             self.up.insert(id.to_owned(), up);
             answer
         };
@@ -428,7 +453,7 @@ impl Session {
     /// Closes one of our published streams; `push` tells the subscribers.
     async fn del_up_conn(&mut self, id: &str, push: bool) -> bool {
         let Some(up) = self.up.remove(id) else { return false };
-        let replace = up.replace(false);
+        let replace = up.replace();
         up.close().await;
         if push && let Some(g) = self.client.group() {
             for c in g.get_clients(Some(&self.client.id)) {
@@ -495,7 +520,7 @@ impl Session {
                         replace.clear();
                     }
                 }
-                Err(e) => self.close_down_conn(id, &e).await,
+                Err(e) => self.close_down_conn(id, &e.to_string()).await,
             }
         } else {
             self.close_down_conn(id, "").await;
@@ -506,19 +531,18 @@ impl Session {
     }
 
     /// Returns whether the replacement was taken care of by an offer.
-    async fn offer_down(&mut self, id: &str, up: Arc<UpConn>, wanted: &[Arc<UpTrack>], limit_sid: bool, replace: &str) -> Result<bool, String> {
+    async fn offer_down(&mut self, id: &str, up: Arc<UpConn>, wanted: &[Arc<UpTrack>], limit_sid: bool, replace: &str) -> Result<bool, StreamError> {
         if self.up.contains_key(&up.id) {
             return Err("adding duplicate connection".into());
         }
-        if !self.down.contains_key(id) {
-            let down = DownConn::new(&self.pc_config(), up, self.sink()).await.map_err(|e| e.to_string())?;
-            self.down.insert(id.to_owned(), down);
-        }
-        let down = self.down.get_mut(id).expect("just inserted");
-        if !down.replace_tracks(wanted, limit_sid).await.map_err(|e| e.to_string())? {
+        let down = match self.down.entry(id.to_owned()) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(DownConn::new(&self.client.pc_config(), up, self.client.sink()).await?),
+        };
+        if !down.replace_tracks(wanted, limit_sid).await? {
             return Ok(false);
         }
-        if let Some(sdp) = down.negotiate(false).await.map_err(|e| e.to_string())? {
+        if let Some(sdp) = down.negotiate(Negotiation::Needed).await? {
             let m = Self::offer_message(down, sdp, replace);
             self.write(&m);
         }
@@ -534,8 +558,7 @@ impl Session {
             return self.close_down_conn(id, &e.to_string()).await;
         }
         if down.negotiation > Negotiation::Unneeded {
-            let restart = down.negotiation == Negotiation::RestartIce;
-            match down.negotiate(restart).await {
+            match down.negotiate(down.negotiation).await {
                 Ok(Some(sdp)) => {
                     let m = Self::offer_message(down, sdp, "");
                     self.write(&m);
@@ -548,7 +571,7 @@ impl Session {
 
     async fn renegotiate_down(&mut self, id: &str) {
         let Some(down) = self.down.get_mut(id) else { return };
-        match down.negotiate(true).await {
+        match down.negotiate(Negotiation::RestartIce).await {
             Ok(Some(sdp)) => {
                 let m = Self::offer_message(down, sdp, "");
                 self.write(&m);
@@ -576,7 +599,7 @@ impl Session {
             down.close().await;
         }
         group::del_client(&g, self.client.as_ref());
-        let mut s = self.client.state.lock().unwrap();
+        let mut s = self.client.state.lock();
         s.permissions.clear();
         s.data.clear();
         s.group = None;
@@ -639,7 +662,7 @@ impl Session {
                 }
                 if let Err(e) = self.got_offer(&m.id, &m.label, m.sdp, &m.replace).await {
                     log::info!("offer: {e}");
-                    self.fail_up_conn(&m.id, &e);
+                    self.fail_up_conn(&m.id, &e.to_string());
                 }
             }
             "answer" => {
@@ -678,7 +701,7 @@ impl Session {
                 }
             }
             "chat" | "usermessage" => self.chat(m),
-            "groupaction" => self.group_action(m).await?,
+            "groupaction" => self.group_action(m)?,
             "useraction" => self.user_action(m)?,
             "ping" => self.write(&Message::new("pong")),
             "pong" => {}
@@ -707,12 +730,16 @@ impl Session {
         let joined = if too_much_data(&data) {
             Err(JoinError::User("too much data".into()))
         } else {
-            self.client.state.lock().unwrap().data = data;
-            let creds = Creds { username: m.username.clone(), password: m.password.clone(), token: m.token.clone(), system: false };
+            self.client.state.lock().data = data;
+            let creds = Creds {
+                username: m.username.clone(),
+                password: m.password.clone(),
+                token: m.token.clone(),
+                system: false,
+                sender: self.client.sender,
+            };
             // Password hashing may be slow; don't stall the other tasks on this thread.
-            tokio::task::block_in_place(|| {
-                galene_config::throttle::from_sender(self.client.sender, || group::add_client(&m.group, self.me(), Some(creds)))
-            })
+            tokio::task::block_in_place(|| group::add_client(&m.group, self.me(), Some(creds)))
         };
         let g = match joined {
             Ok(g) => g,
@@ -756,7 +783,7 @@ impl Session {
             });
             return Ok(());
         }
-        self.client.state.lock().unwrap().group = Some(g);
+        self.client.state.lock().group = Some(g);
         Ok(())
     }
 
@@ -811,7 +838,7 @@ impl Session {
         }
     }
 
-    async fn group_action(&mut self, m: Message) -> Result<(), End> {
+    fn group_action(&mut self, m: Message) -> Result<(), End> {
         let Some(g) = self.client.group() else {
             self.error("join a group first");
             return Ok(());
@@ -854,7 +881,7 @@ impl Session {
                     };
                 }
                 let message = m.value.as_ref().and_then(Value::as_str).unwrap_or_default();
-                g.set_locked(m.kind == "lock", message);
+                g.set_locked((m.kind == "lock").then_some(message));
             }
             "record" => {
                 if !has("record") {
@@ -876,7 +903,7 @@ impl Session {
                             c.request_conns(disk.clone(), &g, "");
                         }
                     }
-                    Err(e) => self.error(&e),
+                    Err(e) => self.error(&e.to_string()),
                 }
                 #[cfg(not(feature = "recording"))]
                 self.error("this server doesn't record");
@@ -931,7 +958,7 @@ impl Session {
                 };
                 let (error, value) = match result {
                     Ok(v) => (String::new(), v),
-                    Err((e, msg)) => (e.to_owned(), json!(msg)),
+                    Err(e) => (e.kind().to_owned(), json!(e.to_string())),
                 };
                 self.write(&Message { kind: kind.into(), privileged: true, error, value: Some(value), ..Message::new("usermessage") });
             }
@@ -1019,7 +1046,7 @@ impl Session {
                         Ok(())
                     };
                 }
-                self.client.state.lock().unwrap().data = data.clone();
+                self.client.state.lock().data = data.clone();
                 let (id, user, perms) = (self.client.id.clone(), self.client.username(), self.client.permissions());
                 for c in g.get_clients(None) {
                     c.push_client(&g.name, "change", &id, &user, &perms, &data);
@@ -1060,7 +1087,7 @@ impl Session {
             Action::RequestConns { target, g, id } => {
                 if self.client.group().is_some_and(|mine| Arc::ptr_eq(&mine, &g)) {
                     for up in self.up.values().filter(|u| id.is_empty() || u.id == id) {
-                        target.push_conn(&g, &up.id, Some(up.clone()), up.tracks(), &up.replace(false));
+                        target.push_conn(&g, &up.id, Some(up.clone()), up.tracks(), &up.replace());
                     }
                 }
             }
@@ -1098,7 +1125,7 @@ impl Session {
             ..Message::new("joined")
         };
         if let Some(g) = &g {
-            m.status = Some(g.status(true, None));
+            m.status = Some(g.status(StatusFor::Member, None));
             m.data = Some(g.data());
         }
         self.write(&m);
@@ -1124,7 +1151,7 @@ impl Session {
         // Read before taking the client's lock: a join takes the group's lock, then its clients'.
         let recording = g.description().allow_recording;
         {
-            let mut s = self.client.state.lock().unwrap();
+            let mut s = self.client.state.lock();
             let p = &mut s.permissions;
             let add = |p: &mut Vec<String>, v: &str| {
                 if !p.iter().any(|x| x == v) {
@@ -1151,7 +1178,7 @@ impl Session {
             group: g.name.clone(),
             username: Some(self.client.username()),
             permissions: self.client.permissions(),
-            status: Some(g.status(true, None)),
+            status: Some(g.status(StatusFor::Member, None)),
             rtc_configuration: Some(crate::server().browser_ice(&self.client.username(), &self.client.id)),
             ..Message::new("joined")
         });
@@ -1295,7 +1322,7 @@ mod tests {
         let client = Arc::new(WebClient { id: "limits".into(), addr, sender: None, state: Mutex::default(), actions, out, queued: Arc::default() });
         let creds = Creds { username: Some("u".into()), password: "pw".into(), ..Default::default() };
         let g = group::add_client("limits", client.clone(), Some(creds)).unwrap();
-        client.state.lock().unwrap().group = Some(g);
+        client.state.lock().group = Some(g);
         let mut s = Session { client, requested: HashMap::new(), up: HashMap::new(), down: HashMap::new() };
         let too_many = ["abort", "too many media sections"];
 
@@ -1343,7 +1370,7 @@ mod tests {
         assert_eq!(send_offer(&mut s, &mut told, "cam", offer(0..2)).await, ["answer"]);
 
         // A subscriber's candidates: as many and as long as a browser's, until its answer.
-        let mut down = DownConn::new(&s.pc_config(), s.up["cam"].clone(), s.sink()).await.unwrap();
+        let mut down = DownConn::new(&s.client.pc_config(), s.up["cam"].clone(), s.client.sink()).await.unwrap();
         let candidate = |c: String| RTCIceCandidateInit { candidate: c, ..Default::default() };
         let host = |port: usize| candidate(format!("candidate:1 1 udp 2130706431 192.0.2.1 {port} typ host"));
         assert!(down.add_ice_candidate(candidate(format!("candidate:{} 1 udp 1 192.0.2.1 9 typ host", "f".repeat(1024)))).await.is_err());
@@ -1444,7 +1471,7 @@ mod tests {
         let creds = |u: &str| Creds { username: Some(u.into()), password: "pw".into(), ..Default::default() };
         let x = web("x");
         let g = group::add_client("capped", x.clone(), Some(creds("x"))).unwrap();
-        x.state.lock().unwrap().group = Some(g.clone());
+        x.state.lock().group = Some(g.clone());
         let (y, (joined_tx, joined)) = (web("y"), std::sync::mpsc::channel());
         let yc = y.clone();
         std::thread::spawn(move || joined_tx.send(group::add_client("capped", yc, Some(creds("y"))).is_ok()));

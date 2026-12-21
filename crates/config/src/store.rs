@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::description::clean_rooted;
@@ -63,10 +64,6 @@ impl GroupStore {
             data_dir: data_dir.into(),
             cache: Mutex::default(),
         }
-    }
-
-    fn lock(&self) -> MutexGuard<'_, HashMap<PathBuf, Arc<Description>>> {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Reads `config.json`.  A missing file yields the default
@@ -143,7 +140,7 @@ impl GroupStore {
     /// description made private.
     pub fn get_description(&self, name: &str) -> Result<Arc<Description>, Error> {
         let (meta, file, is_subgroup) = self.find(name, true, |p| fs::metadata(p))?;
-        let mut cache = self.lock();
+        let mut cache = self.cache.lock();
         let base = match cache.get(&file) {
             Some(d) if d.file_size == meta.len() && d.mod_time == meta.modified().ok() => d.clone(),
             _ => {
@@ -190,7 +187,7 @@ impl GroupStore {
     /// Deletes a group's description if it matches `etag`.  Like Galène,
     /// this doesn't require `writableGroups`.
     pub fn delete_description(&self, name: &str, etag: &str) -> Result<(), Error> {
-        let mut cache = self.lock();
+        let mut cache = self.cache.lock();
         let (meta, file, _) = self.find(name, false, |p| fs::metadata(p))?;
         if etag != make_etag(meta.len(), meta.modified()?) {
             return Err(Error::TagMismatch);
@@ -211,7 +208,7 @@ impl GroupStore {
         if desc.users.is_some() || desc.wildcard_user.is_some() || desc.auth_keys.is_some() {
             return Err(Error::other("description is not sanitised"));
         }
-        let mut cache = self.lock();
+        let mut cache = self.cache.lock();
         let (old, file) = match self.read_description(name) {
             Ok(old) => {
                 let file = old.file_name.clone();
@@ -283,7 +280,7 @@ impl GroupStore {
         if let Some(k) = &keys {
             jwt::parse_keys(k, "", "")?;
         }
-        let mut cache = self.lock();
+        let mut cache = self.cache.lock();
         let mut desc = self.read_description(group)?;
         desc.auth_keys = keys;
         self.rewrite(&mut cache, &desc.file_name.clone(), &desc)
@@ -335,7 +332,7 @@ impl GroupStore {
         etag: &str,
     ) -> Result<(), Error> {
         check_wildcard(username, wildcard)?;
-        let mut cache = self.lock();
+        let mut cache = self.cache.lock();
         let mut desc = self.read_description(group)?;
         let exists = if wildcard {
             desc.wildcard_user.is_some()
@@ -371,7 +368,7 @@ impl GroupStore {
         if !user.password.kind.is_empty() || user.password.key.is_some() {
             return Err(Error::other("user description is not sanitised"));
         }
-        let mut cache = self.lock();
+        let mut cache = self.cache.lock();
         let mut desc = self.read_description(group)?;
         let old = if wildcard {
             desc.wildcard_user.as_ref()
@@ -405,7 +402,7 @@ impl GroupStore {
         pw: Password,
     ) -> Result<(), Error> {
         check_wildcard(username, wildcard)?;
-        let mut cache = self.lock();
+        let mut cache = self.cache.lock();
         let mut desc = self.read_description(group)?;
         let user = if wildcard {
             desc.wildcard_user.as_mut()

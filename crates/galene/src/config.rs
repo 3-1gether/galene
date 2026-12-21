@@ -1,11 +1,13 @@
 //! The server's view of galene-config: the group store, the token store, and the
 //! glue between their errors and the group code.
 
+use std::net::IpAddr;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use galene_config::token::{Stateful, TokenStore};
 use galene_config::{Configuration, Error, GroupStore, NotAuthorised};
+use parking_lot::RwLock;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
@@ -14,24 +16,24 @@ use crate::group::{Group, JoinError};
 pub use galene_config::ClientCredentials as Creds;
 pub type Desc = galene_config::Description;
 
-static STORE: RwLock<Option<&'static GroupStore>> = RwLock::new(None);
-static TOKENS: RwLock<Option<&'static TokenStore>> = RwLock::new(None);
+static STORE: RwLock<Option<Arc<GroupStore>>> = RwLock::new(None);
+static TOKENS: RwLock<Option<Arc<TokenStore>>> = RwLock::new(None);
 
 /// Sets the groups and data directories. Main calls it once; tests that change the
-/// directories (as Galène's tests assign group.Directory) call it again, leaking the
+/// directories (as Galène's tests assign group.Directory) call it again, replacing the
 /// previous stores.
 pub fn init(groups_dir: &Path, data_dir: &Path) {
-    *STORE.write().unwrap() = Some(Box::leak(Box::new(GroupStore::new(groups_dir, data_dir))));
+    *STORE.write() = Some(Arc::new(GroupStore::new(groups_dir, data_dir)));
     let tokens = TokenStore::new(Some(data_dir.join("var").join("tokens.jsonl")));
-    *TOKENS.write().unwrap() = Some(Box::leak(Box::new(tokens)));
+    *TOKENS.write() = Some(Arc::new(tokens));
 }
 
-pub fn store() -> &'static GroupStore {
-    STORE.read().unwrap().expect("config::init called in main")
+pub fn store() -> Arc<GroupStore> {
+    STORE.read().clone().expect("config::init called in main")
 }
 
-pub fn tokens() -> &'static TokenStore {
-    TOKENS.read().unwrap().expect("config::init called in main")
+pub fn tokens() -> Arc<TokenStore> {
+    TOKENS.read().clone().expect("config::init called in main")
 }
 
 /// data/config.json; re-read on every call, as Galène does.
@@ -73,14 +75,15 @@ pub fn user_exists(desc: &Desc, username: &str) -> bool {
 
 /// Checks credentials against a group's description; returns username and permissions.
 pub fn get_permission(desc: &Desc, group: &str, creds: &Creds) -> Result<(String, Vec<String>), JoinError> {
-    desc.get_permission(group, creds, &conf().canonical_host, tokens()).map_err(join_error)
+    desc.get_permission(group, creds, &conf().canonical_host, &tokens()).map_err(join_error)
 }
 
-/// Whether `user`/`password` grant `perm` in `group` (basic auth on /recordings/).
-pub fn has_permission_with_password(group: &str, user: &str, password: &str, perm: &str) -> bool {
+/// Whether `user`/`password`, sent by `sender`, grant `perm` in `group` (basic auth on
+/// /recordings/).
+pub fn has_permission_with_password(group: &str, user: &str, password: &str, perm: &str, sender: Option<IpAddr>) -> bool {
     let Ok(desc) = store().get_description(group) else { return false };
-    let creds = Creds { username: Some(user.to_owned()), password: password.to_owned(), ..Default::default() };
-    match desc.get_permission(group, &creds, &conf().canonical_host, tokens()) {
+    let creds = Creds { username: Some(user.to_owned()), password: password.to_owned(), sender, ..Default::default() };
+    match desc.get_permission(group, &creds, &conf().canonical_host, &tokens()) {
         Ok((_, perms)) => perms.iter().any(|p| p == perm),
         Err(Error::NotAuthorised(_)) => {
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -110,18 +113,42 @@ pub fn expire_tokens() {
 
 // ---------- tokens created from the chat (groupaction maketoken/edittoken/listtokens) ----------
 
-type TokenResult = Result<Value, (&'static str, String)>;
-
-fn not_authorised() -> (&'static str, String) {
-    ("not-authorised", "not authorised".into())
+/// Why a token action from the chat failed.
+#[derive(Debug)]
+pub enum TokenError {
+    NotAuthorised,
+    Other(String),
 }
 
-fn error(m: impl ToString) -> (&'static str, String) {
-    ("error", m.to_string())
+impl TokenError {
+    /// The kind of error the client is told: Galène's "not-authorised" or "error".
+    pub fn kind(&self) -> &'static str {
+        match self {
+            TokenError::NotAuthorised => "not-authorised",
+            TokenError::Other(_) => "error",
+        }
+    }
+}
+
+impl std::fmt::Display for TokenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TokenError::NotAuthorised => f.write_str("not authorised"),
+            TokenError::Other(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for TokenError {}
+
+type TokenResult = Result<Value, TokenError>;
+
+fn error(m: impl ToString) -> TokenError {
+    TokenError::Other(m.to_string())
 }
 
 /// parseStatefulToken in Go: only these fields; times are RFC 3339 or milliseconds from now.
-fn parse_token(v: Option<&Value>) -> Result<(Stateful, bool), (&'static str, String)> {
+fn parse_token(v: Option<&Value>) -> Result<(Stateful, bool), TokenError> {
     let Some(Value::Object(m)) = v else { return Err(error("bad token value")) };
     let string = |k: &str| match m.get(k) {
         None | Some(Value::Null) => Ok(None),
@@ -168,7 +195,7 @@ fn to_json(t: &Stateful) -> TokenResult {
 pub fn make_token(g: &Group, username: &str, perms: &[String], value: Option<&Value>) -> TokenResult {
     let has = |p: &str| perms.iter().any(|x| x == p);
     if !has("token") {
-        return Err(not_authorised());
+        return Err(TokenError::NotAuthorised);
     }
     let (mut tok, _) = parse_token(value)?;
     if !tok.token.is_empty() {
@@ -185,7 +212,7 @@ pub fn make_token(g: &Group, username: &str, perms: &[String], value: Option<&Va
         return Err(error("that username is taken"));
     }
     if tok.permissions.iter().flatten().any(|p| !has(p)) {
-        return Err(not_authorised());
+        return Err(TokenError::NotAuthorised);
     }
     if !username.is_empty() {
         tok.issued_by = Some(username.to_owned());
@@ -197,7 +224,7 @@ pub fn make_token(g: &Group, username: &str, perms: &[String], value: Option<&Va
 
 pub fn edit_token(perms: &[String], value: Option<&Value>) -> TokenResult {
     if !perms.iter().any(|p| p == "op") || !perms.iter().any(|p| p == "token") {
-        return Err(not_authorised());
+        return Err(TokenError::NotAuthorised);
     }
     let (tok, has_permissions) = parse_token(value)?;
     if !tok.group.is_empty() || tok.username.is_some() || has_permissions {
@@ -216,7 +243,7 @@ pub fn edit_token(perms: &[String], value: Option<&Value>) -> TokenResult {
 
 pub fn list_tokens(g: &Group, perms: &[String]) -> TokenResult {
     if !perms.iter().any(|p| p == "op") || !perms.iter().any(|p| p == "token") {
-        return Err(not_authorised());
+        return Err(TokenError::NotAuthorised);
     }
     let (list, _) = tokens().list(&g.name).map_err(error)?;
     Ok(json!(list))
@@ -235,6 +262,16 @@ mod tests {
         assert!(parse_token(Some(&json!({"expires": "yesterday"}))).is_err());
         assert!(parse_token(Some(&json!({"permissions": [1]}))).is_err());
         assert!(parse_token(None).is_err());
+    }
+
+    /// The client is told the kind of error and its text, as Go tells it.
+    #[test]
+    fn token_errors() {
+        let told = |r: TokenResult| r.map_err(|e| (e.kind(), e.to_string())).unwrap_err();
+        assert_eq!(told(edit_token(&[], None)), ("not-authorised", "not authorised".into()));
+        let perms = ["op".to_owned(), "token".to_owned()];
+        assert_eq!(told(edit_token(&perms, None)), ("error", "bad token value".into()));
+        assert_eq!(told(edit_token(&perms, Some(&json!({"group": "g"})))), ("error", "this field cannot be edited".into()));
     }
 }
 
