@@ -25,7 +25,7 @@ pub(crate) fn usage(name: &str) -> String {
   -mdns                  gather mDNS addresses (accepted for compatibility; remote mDNS is always resolved)
   -recordings directory  recordings directory (default \"./recordings/\")
   -relay-only            require use of TURN relays for all media traffic
-  -static directory      web server root directory (default: the built-in web UI)
+  -static directory      web server root directory (default: the built-in pages, if any)
   -turn address          built-in TURN server address (\"\" to disable) (default \"auto\")
   -udp-range port        UDP port (multiplexing) or port1-port2 (range)"
     )

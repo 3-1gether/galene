@@ -21,17 +21,33 @@ routes, web pages and settings.
 
 ## Quick start
 
-You need Rust (stable) and, for the web client, the `static/` folder of a
-[Galène](https://github.com/jech/galene) checkout.
+You need Rust (stable) and git.
 
-```sh
-cargo build --release
-./target/release/galene -insecure -http :8443 -static <galene>/static   # http, to try it out
-./target/release/galene -static <galene>/static                          # https on :8443
-```
+1. Build galene:
 
-With https it uses `data/cert.pem` and `data/key.pem`, or a self-signed certificate. Once the
-group below exists, open `http://localhost:8443/group/test/`.
+   ```sh
+   cargo build --release
+   ```
+
+2. Get Galène's web client. The `galene` program has no web pages of its own: the pages people
+   open to join a group are Galène's, in the `static/` folder of
+   [Galène's repository](https://github.com/jech/galene). Clone it next to this one:
+
+   ```sh
+   git clone --depth 1 https://github.com/jech/galene.git ../galene-go
+   ```
+
+   galene was tested with Galène's web client at commit `a625c00` (December 2026).
+
+3. Run it with those pages:
+
+   ```sh
+   ./target/release/galene -insecure -http :8443 -static ../galene-go/static   # http, to try it out
+   ./target/release/galene -static ../galene-go/static                          # https on :8443
+   ```
+
+   With https it uses `data/cert.pem` and `data/key.pem`, or a self-signed certificate. Once
+   the group below exists, open `http://localhost:8443/group/test/`.
 
 ## Configuration
 
