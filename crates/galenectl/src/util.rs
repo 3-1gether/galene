@@ -1,9 +1,14 @@
 //! Ports of the Go library behaviour galenectl relies on: url.JoinPath,
 //! path.Match, group permissions and passwords, encoding/json output.
 
+use std::{iter, str};
+
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::ser::PrettyFormatter;
+use serde_json::{Serializer, Value, json};
 use sha2::Sha256;
+
+use crate::ctl;
 
 /// url.JoinPath(base, elems...)
 pub fn join_url(base: &str, elems: &[&str]) -> Result<String, String> {
@@ -27,7 +32,7 @@ pub fn join_url(base: &str, elems: &[&str]) -> Result<String, String> {
     let rooted = first.starts_with('/');
     let first = if rooted { first } else { format!("/{first}") };
     let last = elems.last().copied().unwrap_or(first.as_str());
-    let all: Vec<&str> = std::iter::once(first.as_str())
+    let all: Vec<&str> = iter::once(first.as_str())
         .chain(elems.iter().copied())
         .filter(|e| !e.is_empty())
         .collect();
@@ -55,7 +60,7 @@ pub fn join_url(base: &str, elems: &[&str]) -> Result<String, String> {
     Ok(format!("{head}{slash}{path}{tail}"))
 }
 
-/// path.Clean
+/// Go's `path.Clean`.
 fn clean(p: &str) -> String {
     let rooted = p.starts_with('/');
     let mut out: Vec<&str> = Vec::new();
@@ -79,7 +84,7 @@ fn clean(p: &str) -> String {
     }
 }
 
-/// shouldEscape(c, encodePath)
+/// Go's `shouldEscape(c, encodePath)`.
 fn should_escape(c: u8) -> bool {
     !(c.is_ascii_alphanumeric() || b"-_.~$&+,/:;=@".contains(&c))
 }
@@ -113,7 +118,7 @@ fn unescape(s: &str) -> Result<Vec<u8>, String> {
         }
         match b
             .get(i + 1..i + 3)
-            .and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok())
+            .and_then(|h| u8::from_str_radix(str::from_utf8(h).ok()?, 16).ok())
         {
             Some(c) if b[i + 1].is_ascii_hexdigit() => out.push(c),
             _ => {
@@ -128,7 +133,7 @@ fn unescape(s: &str) -> Result<Vec<u8>, String> {
 
 pub const ERR_BAD_PATTERN: &str = "syntax error in pattern";
 
-/// path.Match
+/// Go's `path.Match`.
 pub fn path_match(pattern: &str, name: &str) -> Result<bool, &'static str> {
     let (mut pattern, mut name) = (pattern.as_bytes(), name.as_bytes());
     'pattern: while !pattern.is_empty() {
@@ -191,17 +196,20 @@ fn scan_chunk(mut p: &[u8]) -> (bool, &[u8], &[u8]) {
     (star, &p[..i], &p[i..])
 }
 
-/// utf8.DecodeRune
+/// Go's `utf8.DecodeRune`.
 fn decode_rune(s: &[u8]) -> (u32, usize) {
     for n in 1..=s.len().min(4) {
-        if let Ok(c) = std::str::from_utf8(&s[..n]) {
+        if let Ok(c) = str::from_utf8(&s[..n]) {
             return (c.chars().next().map_or(0xfffd, u32::from), n);
         }
     }
     (0xfffd, s.len().min(1))
 }
 
-fn match_chunk<'a>(mut chunk: &[u8], mut s: &'a [u8]) -> Result<Option<&'a [u8]>, &'static str> {
+fn match_chunk<'name>(
+    mut chunk: &[u8],
+    mut s: &'name [u8],
+) -> Result<Option<&'name [u8]>, &'static str> {
     let mut failed = false;
     while !chunk.is_empty() {
         if !failed && s.is_empty() {
@@ -298,7 +306,7 @@ pub fn match_any(patterns: &[String], value: &str) -> Result<bool, &'static str>
     Ok(false)
 }
 
-/// group.permissionsMap
+/// Galène's `group.permissionsMap`.
 fn permissions_map(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "op" => &["op", "present", "message", "caption", "token"],
@@ -333,20 +341,20 @@ impl Permissions {
         }
     }
 
-    /// Permissions.Permissions(nil)
+    /// Galène's `Permissions.Permissions(nil)`.
     #[cfg(test)]
     pub fn expand(&self) -> Vec<String> {
         match self {
             Permissions::Named(n) => permissions_map(n)
                 .unwrap_or(&[])
                 .iter()
-                .map(|s| s.to_string())
+                .map(ToString::to_string)
                 .collect(),
             Permissions::List(l) => l.clone().unwrap_or_default(),
         }
     }
 
-    /// formatPermissions
+    /// galenectl's `formatPermissions`.
     pub fn format(&self) -> String {
         match self {
             Permissions::Named(n) => n.clone(),
@@ -358,6 +366,10 @@ impl Permissions {
 
 /// formatRawPermissions: sorted first letters, with an H for
 /// includeSubgroups (used by list-tokens).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "Galène's test calls it as Go's formatRawPermissions"
+)]
 pub fn format_raw_permissions(perms: &[String], subgroups: bool) -> String {
     let mut b: Vec<u8> = perms
         .iter()
@@ -370,7 +382,11 @@ pub fn format_raw_permissions(perms: &[String], subgroups: bool) -> String {
     format!("[{}]", String::from_utf8_lossy(&b))
 }
 
-/// parsePermissions
+/// parsePermissions: a permission name, expanded to its list if `expand`, or a JSON list.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "Galène's test calls it as Go's parsePermissions"
+)]
 pub fn parse_permissions(p: &str, expand: bool) -> Result<Value, String> {
     let p = p.trim();
     if p.is_empty() {
@@ -388,14 +404,14 @@ pub fn parse_permissions(p: &str, expand: bool) -> Result<Value, String> {
         .ok_or_else(|| "unknown permission".into())
 }
 
-/// group.Password, as galenectl imports Galène's group package
+/// Galène's `group.Password`, as galenectl imports Galène's group package.
 pub use galene_config::Password;
 
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// makePassword
+/// galenectl's `makePassword`.
 pub fn make_password(
     pw: &str,
     algorithm: &str,
@@ -439,7 +455,7 @@ pub fn make_password(
         }
         "wildcard" => {
             if !pw.is_empty() {
-                crate::fatal("Wildcard password must be the empty string");
+                ctl::fatal("Wildcard password must be the empty string");
             }
             Ok(Password {
                 kind: "wildcard".into(),
@@ -450,17 +466,25 @@ pub fn make_password(
     }
 }
 
-/// encoding/json output: compact (json.Marshal) or indented by four spaces
-/// (Encoder.SetIndent), with Go's HTML escaping.
-pub fn go_json(v: &impl Serialize, indent: bool) -> String {
+/// encoding/json output (json.Marshal), with Go's HTML escaping.
+pub fn go_json(v: &impl Serialize) -> String {
     let mut buf = Vec::new();
-    let r = if indent {
-        let f = serde_json::ser::PrettyFormatter::with_indent(b"    ");
-        v.serialize(&mut serde_json::Serializer::with_formatter(&mut buf, f))
-    } else {
-        v.serialize(&mut serde_json::Serializer::new(&mut buf))
-    };
-    r.expect("JSON serialisation of in-memory values");
+    v.serialize(&mut Serializer::new(&mut buf))
+        .expect("JSON serialisation of in-memory values");
+    go_escaped(buf)
+}
+
+/// [`go_json`], indented by four spaces (Encoder.SetIndent).
+pub fn go_json_indented(v: &impl Serialize) -> String {
+    let mut buf = Vec::new();
+    let f = PrettyFormatter::with_indent(b"    ");
+    v.serialize(&mut Serializer::with_formatter(&mut buf, f))
+        .expect("JSON serialisation of in-memory values");
+    go_escaped(buf)
+}
+
+/// serde's output escaped as Go's.
+fn go_escaped(buf: Vec<u8>) -> String {
     // these characters can only occur inside strings in serde's output
     String::from_utf8(buf)
         .expect("serde_json emits UTF-8")
@@ -471,7 +495,7 @@ pub fn go_json(v: &impl Serialize, indent: bool) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-/// time.Time.MarshalJSON (RFC 3339 with trimmed nanoseconds) of now + ns
+/// Go's `time.Time.MarshalJSON` (RFC 3339 with trimmed nanoseconds) of now + `ns`.
 pub fn time_from_now(ns: i64) -> String {
     let t = jiff::ZonedDateTime::now() + jiff::SignedDuration::from_nanos(ns);
     let mut s = t.strftime("%Y-%m-%dT%H:%M:%S").to_string();
@@ -498,7 +522,7 @@ mod tests {
             .collect()
     }
 
-    /// group.Password.Match, for the types makePassword produces
+    /// Galène's `group.Password.Match`, for the types `makePassword` produces.
     fn password_match(p: &Password, pw: &str) -> bool {
         match p.kind.as_str() {
             "wildcard" => true,
@@ -526,20 +550,20 @@ mod tests {
         }
         let pw = make_password("", "wildcard", 0, 0, 0, 0).unwrap();
         assert!(password_match(&pw, "notsecretatall"));
-        assert_eq!(go_json(&pw, false), r#"{"type":"wildcard"}"#);
+        assert_eq!(go_json(&pw), r#"{"type":"wildcard"}"#);
 
         let pw = make_password("secret", "pbkdf2", 4096, 32, 8, 0).unwrap();
-        let j: Value = serde_json::from_str(&go_json(&pw, false)).unwrap();
+        let j: Value = serde_json::from_str(&go_json(&pw)).unwrap();
         assert_eq!(j["type"], "pbkdf2");
         assert_eq!(j["hash"], "sha-256");
         assert_eq!(j["iterations"], 4096);
         assert_eq!(j["key"].as_str().unwrap().len(), 64);
         assert_eq!(j["salt"].as_str().unwrap().len(), 16);
-        assert!(go_json(&pw, false).starts_with(r#"{"type":"pbkdf2","hash":"sha-256","key":""#));
+        assert!(go_json(&pw).starts_with(r#"{"type":"pbkdf2","hash":"sha-256","key":""#));
 
         let pw = make_password("secret", "bcrypt", 0, 0, 0, 4).unwrap();
         assert!(pw.key.as_ref().unwrap().starts_with("$2a$04$"));
-        assert_eq!(go_json(&pw, false).find("\"salt\""), None);
+        assert_eq!(go_json(&pw).find("\"salt\""), None);
         let pw = make_password("secret", "bcrypt", 0, 0, 0, 1).unwrap();
         assert!(pw.key.unwrap().starts_with("$2a$10$"));
         assert!(make_password("secret", "bcrypt", 0, 0, 0, 32).is_err());
@@ -585,7 +609,7 @@ mod tests {
             (&["foo", "[", "bar"], "bar", false),
         ];
         for (ps, v, m) in tests {
-            let ps: Vec<String> = ps.iter().map(|s| s.to_string()).collect();
+            let ps: Vec<String> = ps.iter().map(ToString::to_string).collect();
             assert_eq!(match_any(&ps, v).unwrap_or(false), *m, "{ps:?} {v}");
         }
         assert_eq!(match_any(&["[".into()], "x"), Err(ERR_BAD_PATTERN));
@@ -735,11 +759,11 @@ mod tests {
     #[test]
     fn go_json_test() {
         assert_eq!(
-            go_json(&json!({"b": "<&>", "a": []}), false),
+            go_json(&json!({"b": "<&>", "a": []})),
             "{\"a\":[],\"b\":\"\\u003c\\u0026\\u003e\"}"
         );
         assert_eq!(
-            go_json(&json!({"a": {}, "b": [1]}), true),
+            go_json_indented(&json!({"a": {}, "b": [1]})),
             "{\n    \"a\": {},\n    \"b\": [\n        1\n    ]\n}"
         );
     }

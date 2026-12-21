@@ -2,19 +2,26 @@
 //! stream to a WebM file under -recordings.
 
 use std::collections::HashMap;
+use std::future;
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 
 use galene_diskwriter::{Action, Kind, Recorder, StreamRecorder, TrackSpec};
 use parking_lot::Mutex;
+use rtc::rtp;
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 use serde_json::{Map, Value};
 use tokio::sync::{broadcast, oneshot};
+use tokio::task;
 
 use crate::group::{self, Client, Group, JoinError};
-use crate::media::{UpConn, UpTrack};
-use crate::server;
+use crate::media::{TimeOffset, UpConn, UpTrack};
 
+/// The recorder of one group: a member named `RECORDING`, with the `system` permission, that
+/// writes the streams it is sent to files under the recordings directory.
+///
+/// Of each stream it records the first audio track and the best video layer, into
+/// `<recordings>/<group>/`. It leaves the group when kicked, as by the `unrecord` group action.
 pub struct DiskClient {
     id: String,
     group: Arc<Group>,
@@ -24,11 +31,21 @@ pub struct DiskClient {
     conns: Mutex<Option<HashMap<String, oneshot::Sender<()>>>>,
 }
 
+/// Adds a recorder to the group `g`.
+///
+/// It records what the group's members send it: they are asked to with
+/// [`Client::request_conns`], as the `record` group action does, and new streams reach it as
+/// they reach every member.
+///
+/// # Errors
+///
+/// Those of [`group::add_client`]: [`JoinError::NotFound`] if the group's file is gone, and
+/// [`JoinError::Internal`] if it can't be read.
 pub fn start(g: &Arc<Group>) -> Result<Arc<dyn Client>, JoinError> {
     let client = Arc::new_cyclic(|me| DiskClient {
         id: hex_id(),
         group: g.clone(),
-        recorder: Recorder::new(server().recordings_dir.clone()),
+        recorder: Recorder::new(crate::server().recordings_dir.clone()),
         me: me.clone(),
         conns: Mutex::new(Some(HashMap::new())),
     });
@@ -99,7 +116,7 @@ impl Client for DiskClient {
             .iter()
             .filter_map(|k| tracks.iter().find(|t| t.kind == *k).cloned())
             .collect();
-        let specs = chosen
+        let specs: Vec<TrackSpec> = chosen
             .iter()
             .map(|t| TrackSpec {
                 kind: if t.kind == RtpCodecKind::Audio {
@@ -117,9 +134,13 @@ impl Client for DiskClient {
         // under the group's, as wall_ops does.
         let warn = |warnings: Vec<String>| {
             let g = g.clone();
-            tokio::spawn(async move { warnings.iter().for_each(|w| g.wall_ops(w)) });
+            tokio::spawn(async move {
+                for w in &warnings {
+                    g.wall_ops(w);
+                }
+            });
         };
-        let rec = match self.recorder.open(&g.name, &up.username, specs) {
+        let rec = match self.recorder.open(&g.name, &up.username, &specs) {
             Ok(r) => r,
             Err(e) => return warn(vec![format!("Write to disk: {e}")]),
         };
@@ -132,7 +153,7 @@ impl Client for DiskClient {
     fn kick(&self, _: &str, _: Option<&str>, _: &str) {
         self.close();
         if let Some(me) = self.me.upgrade() {
-            group::del_client(&self.group, me.as_ref());
+            group::delete_client(&self.group, me.as_ref());
         }
     }
 
@@ -142,9 +163,9 @@ impl Client for DiskClient {
     }
 }
 
-async fn recv(rx: &mut Option<broadcast::Receiver<rtc::rtp::Packet>>) -> Option<rtc::rtp::Packet> {
+async fn recv(rx: &mut Option<broadcast::Receiver<rtp::Packet>>) -> Option<rtp::Packet> {
     let Some(r) = rx else {
-        return std::future::pending().await;
+        return future::pending().await;
     };
     loop {
         match r.recv().await {
@@ -161,14 +182,15 @@ async fn record(
     mut stopped: oneshot::Receiver<()>,
     g: Arc<Group>,
 ) {
-    let mut rx: Vec<Option<broadcast::Receiver<rtc::rtp::Packet>>> =
+    let mut rx: Vec<Option<broadcast::Receiver<rtp::Packet>>> =
         tracks.iter().map(|t| Some(t.subscribe())).collect();
     rx.resize_with(2, || None);
-    let mut reports: Vec<Option<(u64, u32)>> = vec![None; tracks.len()];
-    tracks
-        .iter()
-        .filter(|t| t.kind == RtpCodecKind::Video)
-        .for_each(|t| t.request_keyframe());
+    let mut reports: Vec<Option<TimeOffset>> = vec![None; tracks.len()];
+    for t in &tracks {
+        if t.kind == RtpCodecKind::Video {
+            t.request_keyframe();
+        }
+    }
     let [a, b] = &mut rx[..] else {
         unreachable!("two slots")
     };
@@ -183,18 +205,18 @@ async fn record(
         let report = *track.sender_report.lock();
         if report != reports[index] {
             reports[index] = report;
-            if let Some((ntp, rtp)) = report {
-                rec.set_time_offset(index, ntp, rtp);
+            if let Some(offset) = report {
+                rec.set_time_offset(index, offset.ntp, offset.rtp);
             }
         }
         // Small blocking file writes; keep them off the other tasks on this thread.
-        match tokio::task::block_in_place(|| rec.write_rtp(index, &packet)) {
+        match task::block_in_place(|| rec.write_rtp(index, &packet)) {
             Ok(Action::RequestKeyframe) => track.request_keyframe(),
-            Ok(Action::None) => {}
+            Ok(Action::None | _) => {}
             Err(e) => g.wall_ops(&format!("Write to disk: {e}")),
         }
     }
-    if let Err(e) = tokio::task::spawn_blocking(move || rec.close())
+    if let Err(e) = task::spawn_blocking(move || rec.close())
         .await
         .unwrap_or(Ok(()))
     {

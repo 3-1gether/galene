@@ -84,8 +84,8 @@ setup-check: ## Install the tools check needs (cargo-machete, -outdated, -sort, 
 # ---------------------------------------------------------------- docs
 
 .PHONY: doc
-doc: ## Build rustdoc for every crate (no dependencies).
-	$(CARGO) doc --workspace --no-deps
+doc: ## Build rustdoc for every crate (no dependencies), failing on any rustdoc warning.
+	RUSTDOCFLAGS="-D warnings" $(CARGO) doc --workspace --no-deps --all-features
 
 # ---------------------------------------------------------------- dependencies
 
@@ -120,10 +120,10 @@ audit: ## Check dependencies for security advisories, as CI does (skip some with
 # ---------------------------------------------------------------- bundles
 
 .PHONY: check
-check: fmt-check clippy check-unused-deps check-outdated sort-toml update-dry-run ## rustfmt, clippy, unused/outdated deps, sorted Cargo.toml files, pending updates.
+check: fmt-check clippy doc check-unused-deps check-outdated sort-toml update-dry-run ## rustfmt, clippy, rustdoc, unused/outdated deps, sorted Cargo.toml files, pending updates.
 
 .PHONY: ci
-ci: fmt-check clippy check-unused-deps sort-toml audit test ## rustfmt, clippy, unused deps, sorted Cargo.toml files, security audit, tests.
+ci: fmt-check clippy doc check-unused-deps sort-toml audit test ## rustfmt, clippy, rustdoc, unused deps, sorted Cargo.toml files, security audit, tests (doc tests included).
 
 # ---------------------------------------------------------------- clean
 

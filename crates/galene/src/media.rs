@@ -1,24 +1,29 @@
-//! Media plane. As in Galène, every stream has its own PeerConnection: an *up*
-//! connection carries what a client publishes (the client offers, we answer), a *down*
-//! connection carries one published stream to one subscriber (we offer).
+//! The media plane: peer connections, and the RTP forwarding between them.
+//!
+//! As in Galène, every stream has its own `PeerConnection`: an *up* connection carries what a
+//! client publishes (the client offers, we answer), a *down* connection carries one published
+//! stream to one subscriber (we offer).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::mem;
+use std::net::UdpSocket;
+use std::ops::RangeInclusive;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use futures_util::FutureExt;
-use galene_rtputil::codecs::Flags;
+use galene_ice::TransportPolicy;
+use galene_rtputil::codecs::{self, Flags};
+use galene_rtputil::packetmap;
 use parking_lot::Mutex;
 use rtc::interceptor::{
     Attribute, Interceptor, NackGeneratorBuilder, NackResponderBuilder, Packet, Slot, StreamInfo,
     TaggedPacket,
 };
 use rtc::media_stream::MediaStreamTrack;
-use rtc::peer_connection::configuration::interceptor_registry::{
-    configure_rtcp_reports, configure_simulcast_extension_headers, configure_twcc_receiver_only,
-};
-use rtc::peer_connection::configuration::{RTCIceTransportPolicy, RTCOfferOptions};
+use rtc::peer_connection::configuration::RTCOfferOptions;
+use rtc::peer_connection::configuration::interceptor_registry;
 use rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtc::rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
@@ -31,8 +36,9 @@ use rtc::rtp_transceiver::rtp_sender::{
 use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 use rtc::sansio::Protocol;
 use rtc::{rtcp, rtp};
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::JoinHandle;
+use tokio::time;
 use webrtc::error::{Error, Result};
 use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
@@ -44,8 +50,14 @@ use webrtc::peer_connection::{
 };
 use webrtc::rtp_transceiver::RtpSender;
 
+use crate::udpmux;
+
+/// The bitrate asked of a publisher for its low simulcast layer (`l`), in bits per second.
 pub const LOW_BITRATE: u64 = 100 * 1024;
+/// The least bitrate asked of a publisher for a video track, whatever its subscribers can take,
+/// in bits per second.
 pub const MIN_BITRATE: u64 = LOW_BITRATE * 2;
+/// The most bitrate asked of a publisher for a whole stream, in bits per second.
 pub const MAX_BITRATE: u64 = 1024 * 1024 * 1024;
 const REPORT_TIMEOUT: Duration = Duration::from_secs(30);
 const KEYFRAME_INTERVAL: Duration = Duration::from_millis(300);
@@ -65,36 +77,64 @@ const MAX_SDP_LINES: usize = 1024;
 
 static NEXT_SSRC: AtomicU32 = AtomicU32::new(0x6761_0000);
 
-/// Everything a PeerConnection needs from the server and the group.
+/// Everything a peer connection needs from the server and the group.
 #[derive(Clone, Default)]
-pub struct PcConfig {
+#[non_exhaustive]
+pub struct PeerConnectionConfig {
+    /// The codecs to negotiate, by Galène's names (`vp8`, `opus`, ...); empty for VP8 and Opus.
     pub codecs: Vec<String>,
+    /// The ICE servers the connection may use, with the server's own TURN credential.
     pub ice_servers: Vec<RTCIceServer>,
-    pub relay_only: bool,
-    pub udp_range: Option<(u16, u16)>,
+    /// `Relay` to use TURN relays only (`-relay-only`), which also keeps the connection off the
+    /// single-port mux.
+    pub transport_policy: TransportPolicy,
+    /// The UDP ports to choose from, one per connection; any if `None`.
+    pub udp_ports: Option<RangeInclusive<u16>>,
 }
 
 /// What a connection tells its owner (the client session).
-pub enum PcEvent {
+#[non_exhaustive]
+pub enum PeerConnectionEvent {
+    /// A local ICE candidate, for the client (Galène's `ice` message).
     Ice {
+        /// The id of the stream the connection carries.
         id: String,
+        /// The candidate, as the browser's `RTCIceCandidateInit`.
         candidate: RTCIceCandidateInit,
     },
+    /// ICE failed: a down connection restarts it, a client renegotiates an up one.
     Failed {
+        /// The id of the stream the connection carries.
         id: String,
     },
 }
-pub type EventSink = Arc<dyn Fn(PcEvent) + Send + Sync>;
+
+/// Where a connection's events go. It is called from the connection's tasks, so it returns at
+/// once.
+pub type EventSink = Arc<dyn Fn(PeerConnectionEvent) + Send + Sync>;
 
 // ---------- codecs (group/group.go) ----------
 
-pub(crate) fn fmtp_value<'a>(fmtp: &'a str, key: &str) -> &'a str {
+pub(crate) fn fmtp_value<'fmtp>(fmtp: &'fmtp str, key: &str) -> &'fmtp str {
     fmtp.split(';')
         .find_map(|f| f.trim().strip_prefix(key)?.strip_prefix('='))
         .unwrap_or("")
 }
 
-/// Galène's fixed payload types, so that every leg uses the same numbers.
+/// Galène's fixed payload type for the codec `mime` with the format parameters `fmtp`, so that
+/// every leg uses the same numbers; `None` for a codec Galène doesn't forward.
+///
+/// # Examples
+///
+/// ```
+/// use galene::media::codec_payload_type;
+///
+/// assert_eq!(codec_payload_type("video/VP8", ""), Some(96));
+/// assert_eq!(codec_payload_type("video/VP9", "profile-id=2"), Some(100));
+/// assert_eq!(codec_payload_type("video/H264", "profile-level-id=42e01f"), Some(108));
+/// assert_eq!(codec_payload_type("video/H265", ""), None);
+/// ```
+#[must_use]
 pub fn codec_payload_type(mime: &str, fmtp: &str) -> Option<u8> {
     match mime.to_ascii_lowercase().as_str() {
         "video/vp8" => Some(96),
@@ -122,8 +162,8 @@ pub fn codec_payload_type(mime: &str, fmtp: &str) -> Option<u8> {
     }
 }
 
-fn feedback(video: bool) -> Vec<RTCPFeedback> {
-    if !video {
+fn feedback(kind: RtpCodecKind) -> Vec<RTCPFeedback> {
+    if kind != RtpCodecKind::Video {
         return vec![];
     }
     [
@@ -146,7 +186,11 @@ pub(crate) fn codecs_from_name(name: &str) -> Vec<RTCRtpCodec> {
         clock_rate,
         channels,
         sdp_fmtp_line: fmtp.into(),
-        rtcp_feedback: feedback(mime.starts_with("video/")),
+        rtcp_feedback: feedback(if mime.starts_with("video/") {
+            RtpCodecKind::Video
+        } else {
+            RtpCodecKind::Audio
+        }),
     };
     match name {
         "vp8" => vec![c("video/VP8", 90000, 0, "")],
@@ -205,7 +249,7 @@ pub(crate) fn media_engine(names: &[String]) -> Result<MediaEngine> {
             )?;
         }
     }
-    configure_simulcast_extension_headers(&mut m)?;
+    interceptor_registry::configure_simulcast_extension_headers(&mut m)?;
     Ok(m)
 }
 
@@ -269,12 +313,31 @@ impl Interceptor for RtcpToApp {
     fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
 }
 
-/// What the server last reported to a publisher about each of its streams (receiver reports):
-/// SSRC → (fraction lost out of 256, jitter in RTP timestamp units). For the stats.
-pub type Reports = Arc<Mutex<HashMap<u32, (u8, u32)>>>;
+/// What a receiver report says of a stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Reception {
+    /// The fraction of packets lost, out of 256.
+    pub fraction_lost: u8,
+    /// The interarrival jitter, in RTP timestamp units.
+    pub jitter: u32,
+}
+
+/// What the server last reported to a publisher about each of its streams (receiver reports),
+/// by SSRC. For the stats.
+#[derive(Clone, Debug, Default)]
+pub struct Reports(Arc<Mutex<HashMap<u32, Reception>>>);
+
+impl Reports {
+    /// The last report about the stream `ssrc`.
+    #[must_use]
+    pub fn get(&self, ssrc: u32) -> Option<Reception> {
+        self.0.lock().get(&ssrc).copied()
+    }
+}
 
 /// Notes the receiver reports leaving for the publisher; everything passes through unchanged.
-/// Below the report generator (10_000), which writes towards the wire.
+/// Below the report generator (`10_000`), which writes towards the wire.
 struct ReportTap {
     reports: Reports,
     read: VecDeque<TaggedPacket>,
@@ -299,9 +362,13 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for ReportTap {
         if let Packet::Rtcp(packets) = &msg.message.packet {
             for p in packets {
                 if let Some(rr) = p.as_any().downcast_ref::<ReceiverReport>() {
-                    let mut reports = self.reports.lock();
+                    let mut reports = self.reports.0.lock();
                     for r in &rr.reports {
-                        reports.insert(r.ssrc, (r.fraction_lost, r.jitter));
+                        let reception = Reception {
+                            fraction_lost: r.fraction_lost,
+                            jitter: r.jitter,
+                        };
+                        reports.insert(r.ssrc, reception);
                     }
                 }
             }
@@ -323,7 +390,7 @@ impl Interceptor for ReportTap {
 
 // ---------- PeerConnection construction ----------
 
-/// rtc's configure_nack with a smaller send buffer. Its default keeps 1024 packets per sent
+/// rtc's `configure_nack` with a smaller send buffer. Its default keeps 1024 packets per sent
 /// video track, close to a minute of video at low rates; 256 is still a second at 2.5 Mbit/s,
 /// above the 128 packets Galène's cache usually holds.
 fn configure_nack(registry: Registry, media: &mut MediaEngine) -> Registry {
@@ -349,7 +416,7 @@ struct Handler {
     sink: EventSink,
     /// Set once the connection is made; never for a down connection.
     up: Arc<OnceLock<Weak<UpConn>>>,
-    gathered: tokio::sync::watch::Sender<bool>,
+    gathered: watch::Sender<bool>,
     /// The connection's private UDP port when the single-port mux is on.
     mux_port: Option<u16>,
 }
@@ -358,20 +425,20 @@ struct Handler {
 impl PeerConnectionEventHandler for Handler {
     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
         if let Ok(candidate) = event.candidate.to_json() {
-            if let (Some(mux), Some(port)) = (crate::udpmux::get(), self.mux_port) {
+            if let (Some(mux), Some(port)) = (udpmux::get(), self.mux_port) {
                 for c in mux.rewrite_candidate(&candidate.candidate, port) {
                     let candidate = RTCIceCandidateInit {
                         candidate: c,
                         ..candidate.clone()
                     };
-                    (self.sink)(PcEvent::Ice {
+                    (self.sink)(PeerConnectionEvent::Ice {
                         id: self.id.clone(),
                         candidate,
                     });
                 }
                 return;
             }
-            (self.sink)(PcEvent::Ice {
+            (self.sink)(PeerConnectionEvent::Ice {
                 id: self.id.clone(),
                 candidate,
             });
@@ -379,7 +446,7 @@ impl PeerConnectionEventHandler for Handler {
     }
     async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
         if state == RTCIceConnectionState::Failed {
-            (self.sink)(PcEvent::Failed {
+            (self.sink)(PeerConnectionEvent::Failed {
                 id: self.id.clone(),
             });
         }
@@ -396,24 +463,27 @@ impl PeerConnectionEventHandler for Handler {
     }
 }
 
+/// A connection's address behind the mux, and its port: loopback only, since the mux is its
+/// sole way in and out.
+fn mux_addrs() -> (Vec<String>, u16) {
+    let port = UdpSocket::bind(("127.0.0.1", 0))
+        .and_then(|s| s.local_addr())
+        .map_or(0, |a| a.port());
+    (vec![format!("127.0.0.1:{port}")], port)
+}
+
 /// Picks a UDP port in the configured range that is free right now.
-fn udp_addrs(range: Option<(u16, u16)>, mux: bool) -> (Vec<String>, u16) {
-    if mux {
-        // Loopback only: the mux is this connection's sole way in and out.
-        let port = std::net::UdpSocket::bind(("127.0.0.1", 0))
-            .and_then(|s| s.local_addr())
-            .map_or(0, |a| a.port());
-        return (vec![format!("127.0.0.1:{port}")], port);
-    }
-    let port = match range {
+fn udp_addrs(ports: Option<&RangeInclusive<u16>>) -> (Vec<String>, u16) {
+    let port = match ports {
         None => 0,
-        Some((lo, hi)) => {
+        Some(ports) => {
+            let (lo, hi) = (*ports.start(), *ports.end());
             let span = u32::from(hi - lo) + 1;
             let start = NEXT_SSRC.load(Relaxed) % span;
             // shortcut: probe-then-bind can race with another process; Galène's range mode has the same window.
             (0..span)
                 .map(|i| lo + ((start + i) % span) as u16)
-                .find(|p| std::net::UdpSocket::bind(("0.0.0.0", *p)).is_ok())
+                .find(|p| UdpSocket::bind(("0.0.0.0", *p)).is_ok())
                 .unwrap_or(0)
         }
     };
@@ -426,9 +496,9 @@ fn udp_addrs(range: Option<(u16, u16)>, mux: bool) -> (Vec<String>, u16) {
 /// Our side of an offer/answer as handed out: behind the mux, its ufrag is registered and
 /// its candidates carry the shared port.
 fn sdp_out(mux_port: Option<u16>, sdp: String) -> String {
-    match (crate::udpmux::get(), mux_port) {
+    match (udpmux::get(), mux_port) {
         (Some(mux), Some(port)) => {
-            if let Some(ufrag) = crate::udpmux::sdp_ufrag(&sdp) {
+            if let Some(ufrag) = udpmux::sdp_username_fragment(&sdp) {
                 mux.register(ufrag, port);
             }
             mux.rewrite_sdp(&sdp, port)
@@ -438,7 +508,7 @@ fn sdp_out(mux_port: Option<u16>, sdp: String) -> String {
 }
 
 fn mux_release(mux_port: Option<u16>) {
-    if let (Some(mux), Some(port)) = (crate::udpmux::get(), mux_port) {
+    if let (Some(mux), Some(port)) = (udpmux::get(), mux_port) {
         mux.unregister(port);
     }
 }
@@ -505,26 +575,33 @@ fn check_candidate(c: &RTCIceCandidateInit, pending: usize) -> Result<()> {
 /// `up`: a publisher's connection (with where to note its receiver reports), which also reports
 /// packet arrivals (transport-cc) so the publisher's delay-based congestion control lowers its
 /// bitrate before queues build up.
-async fn new_pc(
-    cfg: &PcConfig,
+async fn new_peer_connection(
+    cfg: &PeerConnectionConfig,
     mut handler: Handler,
     up: Option<Reports>,
 ) -> Result<(Arc<dyn PeerConnection>, Option<u16>)> {
     // Relay-only connections must reach the TURN server themselves, so they skip the mux.
-    let mux = crate::udpmux::get().is_some() && !cfg.relay_only;
-    let (addrs, port) = udp_addrs(cfg.udp_range, mux);
+    let relay_only = cfg.transport_policy == TransportPolicy::Relay;
+    let mux = udpmux::get().is_some() && !relay_only;
+    let (addrs, port) = if mux {
+        mux_addrs()
+    } else {
+        udp_addrs(cfg.udp_ports.as_ref())
+    };
     let mux_port = (mux && port != 0).then_some(port);
     handler.mux_port = mux_port;
     let mut media = media_engine(&cfg.codecs)?;
-    let mut registry = configure_rtcp_reports(configure_nack(Registry::new(), &mut media)).with(
-        Slot::from(14_000),
-        RtcpToApp {
-            read: VecDeque::new(),
-            write: VecDeque::new(),
-        },
-    );
+    let mut registry =
+        interceptor_registry::configure_rtcp_reports(configure_nack(Registry::new(), &mut media))
+            .with(
+                Slot::from(14_000),
+                RtcpToApp {
+                    read: VecDeque::new(),
+                    write: VecDeque::new(),
+                },
+            );
     if let Some(reports) = up {
-        registry = configure_twcc_receiver_only(registry, &mut media)?.with(
+        registry = interceptor_registry::configure_twcc_receiver_only(registry, &mut media)?.with(
             Slot::from(9_500),
             ReportTap {
                 reports,
@@ -534,8 +611,8 @@ async fn new_pc(
         );
     }
     let mut config = RTCConfigurationBuilder::new().with_ice_servers(cfg.ice_servers.clone());
-    if cfg.relay_only {
-        config = config.with_ice_transport_policy(RTCIceTransportPolicy::Relay);
+    if relay_only {
+        config = config.with_ice_transport_policy(cfg.transport_policy.into());
     }
     let pc = PeerConnectionBuilder::new()
         .with_configuration(config.build())
@@ -557,7 +634,7 @@ impl Timed {
     fn set(&self, v: u64) {
         *self.0.lock() = Some((v, Instant::now()));
     }
-    /// The value, or u64::MAX if there has been no report recently (bitrate.Get in Go).
+    /// The value, or `u64::MAX` if there has been no report recently (bitrate.Get in Go).
     fn get(&self) -> u64 {
         match *self.0.lock() {
             Some((v, t)) if t.elapsed() <= REPORT_TIMEOUT => v,
@@ -581,6 +658,7 @@ struct Rate {
 }
 
 impl RateEstimator {
+    /// Counts `bytes` (of RTP payload) received or sent now.
     pub fn accumulate(&self, bytes: usize) {
         let mut s = self.0.lock();
         let now = Instant::now();
@@ -592,6 +670,8 @@ impl RateEstimator {
         }
         s.bytes += bytes as u64;
     }
+    /// The rate, in bytes per second, over the last interval of a second or so; 0 if nothing was
+    /// counted for two seconds.
     pub fn estimate(&self) -> u64 {
         let s = self.0.lock();
         match s.start {
@@ -608,16 +688,21 @@ fn sadd(x: u64, y: u64) -> u64 {
 
 /// The layers of a down track (layerInfo in Go).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LayerInfo {
-    /// current sid, desired sid, and max sid seen
+    /// The spatial layer forwarded now.
     pub sid: u8,
+    /// The spatial layer to switch to, when the stream allows it (a keyframe).
     pub wanted_sid: u8,
+    /// The highest spatial layer seen.
     pub max_sid: u8,
-    /// current tid, desired tid, and max tid seen
+    /// The temporal layer forwarded now.
     pub tid: u8,
+    /// The temporal layer to switch to, when the stream allows it (a sync point).
     pub wanted_tid: u8,
+    /// The highest temporal layer seen.
     pub max_tid: u8,
-    /// if true, stick to sid 0
+    /// Whether only the lowest spatial layer is forwarded ([`SpatialLayers::Lowest`]).
     pub limit_sid: bool,
 }
 
@@ -627,10 +712,12 @@ pub struct DownStats {
     /// Loss-based estimate.
     max_bitrate: Timed,
     max_remb_bitrate: Timed,
-    /// A shared screen: the subscriber's own estimate doesn't limit it (see `get_max_bitrate`).
+    /// A shared screen: the subscriber's own estimate doesn't limit it (see `bitrate_limit`).
     screen: bool,
+    /// The rate sent to the subscriber.
     pub rate: RateEstimator,
-    pub loss: Mutex<(u8, u32)>,
+    /// The subscriber's last receiver report.
+    pub reception: Mutex<Reception>,
     rtt: AtomicU64,
     sr: AtomicU64,
     sr_ntp: AtomicU64,
@@ -639,11 +726,24 @@ pub struct DownStats {
     layer_info: AtomicU32,
 }
 
+/// What a subscriber can take of a track, and the layers it gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BitrateLimit {
+    /// In bits per second.
+    pub bitrate: u64,
+    /// The current spatial layer.
+    pub sid: u8,
+    /// The current temporal layer.
+    pub tid: u8,
+}
+
 impl DownStats {
     /// The bitrate the subscriber can take, and the current spatial and temporal layers
     /// (rtpDownTrack.GetMaxBitrate in Go).
-    pub fn get_max_bitrate(&self) -> (u64, u8, u8) {
-        let layer = self.get_layer_info();
+    #[must_use]
+    pub fn bitrate_limit(&self) -> BitrateLimit {
+        let layer = self.layer_info();
         let mut r = self.max_bitrate.get();
         if r == u64::MAX {
             r = 512 * 1024;
@@ -655,10 +755,24 @@ impl DownStats {
         if !self.screen && rr != 0 && rr < r {
             r = rr;
         }
-        (r, layer.sid, layer.tid)
+        BitrateLimit {
+            bitrate: r,
+            sid: layer.sid,
+            tid: layer.tid,
+        }
     }
 
-    pub fn get_layer_info(&self) -> LayerInfo {
+    /// [`bitrate_limit`](Self::bitrate_limit) as a tuple.
+    #[deprecated(since = "0.4.0", note = "use `bitrate_limit`, whose fields are named")]
+    #[must_use]
+    pub fn get_max_bitrate(&self) -> (u64, u8, u8) {
+        let limit = self.bitrate_limit();
+        (limit.bitrate, limit.sid, limit.tid)
+    }
+
+    /// The layers forwarded to the subscriber, as its packets were last processed.
+    #[must_use]
+    pub fn layer_info(&self) -> LayerInfo {
         let info = self.layer_info.load(Relaxed);
         LayerInfo {
             sid: (info & 0xF) as u8,
@@ -671,6 +785,14 @@ impl DownStats {
         }
     }
 
+    /// The layers forwarded; see [`layer_info`](Self::layer_info).
+    #[deprecated(since = "0.4.0", note = "use `layer_info`")]
+    #[must_use]
+    pub fn get_layer_info(&self) -> LayerInfo {
+        self.layer_info()
+    }
+
+    /// Stores the layers forwarded; each layer number keeps its low four bits.
     pub fn set_layer_info(&self, info: LayerInfo) {
         let l = if info.limit_sid { 1 << 12 } else { 0 };
         self.layer_info.store(
@@ -707,33 +829,34 @@ impl DownStats {
 
 // shortcut: Galène sends its own sender reports to subscribers and derives the RTT from
 // them with these; here the rtc interceptor sends sender reports, so nothing uses them yet.
+// Galène's test calls them by their Go names.
 #[allow(
     dead_code,
     reason = "nothing reads the time offset yet: see the shortcut above"
 )]
 impl DownStats {
-    pub fn set_time_offset(&self, ntp: u64, rtp: u32) {
+    pub(crate) fn set_time_offset(&self, ntp: u64, rtp: u32) {
         self.remote_ntp.store(ntp, Relaxed);
         self.remote_rtp.store(rtp, Relaxed);
     }
 
-    pub fn get_time_offset(&self) -> (u64, u32) {
+    pub(crate) fn get_time_offset(&self) -> (u64, u32) {
         (self.remote_ntp.load(Relaxed), self.remote_rtp.load(Relaxed))
     }
 
-    pub fn get_rtt(&self) -> u64 {
+    pub(crate) fn get_rtt(&self) -> u64 {
         self.rtt.load(Relaxed)
     }
 
-    pub fn set_rtt(&self, rtt: u64) {
+    pub(crate) fn set_rtt(&self, rtt: u64) {
         self.rtt.store(rtt, Relaxed);
     }
 
-    pub fn get_sr_time(&self) -> (u64, u64) {
+    pub(crate) fn get_sr_time(&self) -> (u64, u64) {
         (self.sr.load(Relaxed), self.sr_ntp.load(Relaxed))
     }
 
-    pub fn set_sr_time(&self, tm: u64, ntp: u64) {
+    pub(crate) fn set_sr_time(&self, tm: u64, ntp: u64) {
         self.sr.store(tm, Relaxed);
         self.sr_ntp.store(ntp, Relaxed);
     }
@@ -741,14 +864,32 @@ impl DownStats {
 
 // ---------- up connections ----------
 
+/// What a sender report says: RTP time `rtp` is NTP time `ntp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TimeOffset {
+    /// The NTP time, in NTP's 64-bit format: seconds since 1900 in the high 32 bits, and the
+    /// fraction of a second in the low ones.
+    pub ntp: u64,
+    /// The RTP timestamp at that time, in the track's clock-rate units.
+    pub rtp: u32,
+}
+
 /// One received track, or one simulcast layer of it.
 pub struct UpTrack {
+    /// Audio or video.
     pub kind: RtpCodecKind,
+    /// The codec negotiated for it: MIME type, clock rate, channels and `fmtp` line.
     pub codec: RTCRtpCodec,
+    /// The SSRC its packets carry.
     pub ssrc: u32,
     /// The simulcast rid ("h", "l"), empty without simulcast.
     pub rid: String,
+    /// The publisher's media stream id (`msid`), or empty; a subscriber gets the stream's label
+    /// instead of an empty one.
     pub stream_id: String,
+    /// The publisher's track id, or empty; a subscriber gets the track's kind instead of an empty
+    /// one.
     pub track_id: String,
     remote: Arc<dyn TrackRemote>,
     /// VP8 or VP9: subscribers select layers and rewrite seqnos.
@@ -759,8 +900,9 @@ pub struct UpTrack {
     packets: OnceLock<broadcast::Sender<rtp::Packet>>,
     last_keyframe_request: Mutex<Option<Instant>>,
     locals: Mutex<Vec<Weak<DownStats>>>,
-    /// Latest sender report (ntp, rtp), for recording.
-    pub sender_report: Mutex<Option<(u64, u32)>>,
+    /// Latest sender report, for recording.
+    pub sender_report: Mutex<Option<TimeOffset>>,
+    /// The rate received from the publisher.
     pub rate: RateEstimator,
     /// Packets since the start of the last keyframe, so a new subscriber can start
     /// decoding at once (packetcache keyframe + sendSequence in Go).
@@ -775,8 +917,7 @@ impl UpTrack {
         if self.kind != RtpCodecKind::Video {
             return;
         }
-        let start =
-            galene_rtputil::codecs::keyframe(&self.codec.mime_type, &p.payload) == Some(true);
+        let start = codecs::keyframe(&self.codec.mime_type, &p.payload) == Some(true);
         let mut cache = self.keyframe.lock();
         if start
             && cache
@@ -803,6 +944,8 @@ impl UpTrack {
         Some(cache[..=end].to_vec())
     }
 
+    /// Asks the publisher for a keyframe (an RTCP PLI), at most once every 300 ms; nothing for
+    /// audio. It is sent from a task, so this is called within a tokio runtime.
     pub fn request_keyframe(&self) {
         if self.kind != RtpCodecKind::Video {
             return;
@@ -846,13 +989,11 @@ impl UpTrack {
 
     /// None if the packet can't be parsed.
     fn flags(&self, p: &rtp::Packet) -> Option<Flags> {
-        galene_rtputil::codecs::payload_flags(
-            &self.codec.mime_type,
-            p.header.sequence_number,
-            p.header.marker,
-            &p.payload,
-        )
-        .ok()
+        let header = codecs::Header {
+            seqno: p.header.sequence_number,
+            marker: p.header.marker,
+        };
+        codecs::payload_flags(&self.codec.mime_type, header, &p.payload).ok()
     }
 
     fn add_local(&self, stats: &Arc<DownStats>) {
@@ -867,10 +1008,10 @@ impl UpTrack {
         let mut maxrate = MIN_BITRATE;
         let (mut maxsid, mut maxtid) = (0, 0);
         for stats in self.locals.lock().iter().filter_map(Weak::upgrade) {
-            let (r, sid, tid) = stats.get_max_bitrate();
-            maxsid = maxsid.max(sid);
-            maxtid = maxtid.max(tid);
-            let r = r.max(MIN_BITRATE);
+            let limit = stats.bitrate_limit();
+            maxsid = maxsid.max(limit.sid);
+            maxtid = maxtid.max(limit.tid);
+            let r = limit.bitrate.max(MIN_BITRATE);
             minrate = minrate.min(r);
             maxrate = maxrate.max(r);
         }
@@ -891,24 +1032,33 @@ pub type OnPush = Box<dyn Fn(&Arc<UpConn>) + Send + Sync>;
 
 /// A stream a client publishes.
 pub struct UpConn {
+    /// The stream's id, chosen by the client, and held by this connection while it is open
+    /// ([`Claim`]).
     pub id: String,
+    /// The stream's label: `camera`, `screenshare`, `video`, ...
     pub label: String,
+    /// The id of the client publishing it.
     pub client_id: String,
+    /// That client's username, or empty.
     pub username: String,
-    pub pc: Arc<dyn PeerConnection>,
+    /// The WebRTC connection the stream arrives on.
+    pub peer_connection: Arc<dyn PeerConnection>,
     tracks: Mutex<Vec<Arc<UpTrack>>>,
     replace: Mutex<String>,
     pushed: AtomicBool,
+    /// Set by [`UpConn::close`].
     pub closed: AtomicBool,
     claim: Mutex<Option<Claim>>,
     pending_ice: Mutex<Option<Vec<RTCIceCandidateInit>>>,
     on_push: OnPush,
-    gathered: tokio::sync::watch::Receiver<bool>,
+    gathered: watch::Receiver<bool>,
     mux_port: Option<u16>,
+    /// What the server last reported to the publisher about each track.
     pub reports: Reports,
 }
 
 impl UpConn {
+    /// The tracks received so far: audio first, then video, the best simulcast layer first.
     pub fn tracks(&self) -> Vec<Arc<UpTrack>> {
         self.tracks.lock().clone()
     }
@@ -920,11 +1070,12 @@ impl UpConn {
 
     /// [`replace`](Self::replace), cleared.
     pub fn take_replace(&self) -> String {
-        std::mem::take(&mut *self.replace.lock())
+        mem::take(&mut *self.replace.lock())
     }
 
+    /// Notes that this stream replaces the stream `id` (an `offer`'s `replace`).
     pub fn set_replace(&self, id: &str) {
-        *self.replace.lock() = id.to_owned();
+        id.clone_into(&mut self.replace.lock());
     }
 
     /// Tell everyone about this stream 200ms from now, so tracks arriving together are
@@ -937,13 +1088,20 @@ impl UpConn {
         self.pushed.store(false, Relaxed);
         let me = self.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
+            time::sleep(delay).await;
             if !me.pushed.swap(true, Relaxed) && !me.closed.load(Relaxed) {
                 (me.on_push)(&me);
             }
         });
     }
 
+    /// Adds an ICE candidate from the client; one that comes before the answer is made waits for
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// If the candidate is longer than a browser's (1 kB), if 64 already wait for the answer, or
+    /// if webrtc refuses it.
     pub async fn add_ice_candidate(&self, candidate: RTCIceCandidateInit) -> Result<()> {
         if let Some(pending) = self.pending_ice.lock().as_mut() {
             check_candidate(&candidate, pending.len())?;
@@ -951,45 +1109,56 @@ impl UpConn {
             return Ok(());
         }
         check_candidate(&candidate, 0)?;
-        self.pc.add_ice_candidate(candidate).await
+        self.peer_connection.add_ice_candidate(candidate).await
     }
 
+    /// Closes the connection, and frees its stream id and its port on the mux.
     pub async fn close(&self) {
         self.closed.store(true, Relaxed);
         self.claim.lock().take(); // the id is free again
         mux_release(self.mux_port);
-        let _ = self.pc.close().await;
+        let _ = self.peer_connection.close().await;
     }
 
     /// Our local description once ICE gathering has finished, for peers that don't trickle (WHIP).
     pub async fn gathered_description(&self, timeout: Duration) -> Option<String> {
         let mut gathered = self.gathered.clone();
-        let _ = tokio::time::timeout(timeout, gathered.wait_for(|done| *done)).await;
-        self.pc
+        let _ = time::timeout(timeout, gathered.wait_for(|done| *done)).await;
+        self.peer_connection
             .local_description()
             .await
             .map(|d| sdp_out(self.mux_port, d.sdp))
     }
 
     /// Re-answers a new offer on the same connection (renegotiation, ICE restart).
+    ///
+    /// # Errors
+    ///
+    /// If the offer is bigger than a browser's, has a section other than audio or video, or
+    /// would give the stream more than sixteen media sections; or if webrtc can't apply it or
+    /// answer it.
     pub async fn renegotiate(&self, offer: String) -> Result<String> {
-        let transceivers = self.pc.get_transceivers().await;
+        let transceivers = self.peer_connection.get_transceivers().await;
         let mut mids = vec![];
         for t in &transceivers {
             mids.extend(t.mid().await?);
         }
         check_offer(transceivers.len(), &mids, &offer)?;
-        self.pc
+        self.peer_connection
             .set_remote_description(RTCSessionDescription::offer(offer)?)
             .await?;
-        let answer = self.pc.create_answer(None).await?;
+        let answer = self.peer_connection.create_answer(None).await?;
         let sdp = answer.sdp.clone();
-        self.pc.set_local_description(answer).await?;
+        self.peer_connection.set_local_description(answer).await?;
         Ok(sdp_out(self.mux_port, sdp))
     }
 
+    /// The client's current offer, once applied.
     pub async fn remote_sdp(&self) -> Option<String> {
-        self.pc.remote_description().await.map(|d| d.sdp)
+        self.peer_connection
+            .remote_description()
+            .await
+            .map(|d| d.sdp)
     }
 }
 
@@ -998,8 +1167,22 @@ impl UpConn {
 /// close it). Go doesn't check. Ids are random, so one set for all groups.
 static PUBLISHERS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
-/// A stream id held by the [`UpConn`] publishing it, free again when this is dropped. Whoever
-/// holds it is the owner: clients choose their own ids, so those can't tell two connections apart.
+/// A stream id held by the [`UpConn`] publishing it, free again when this is dropped.
+///
+/// Whoever holds it is the owner: clients choose their own ids, so those can't tell two
+/// connections apart. There is one set of ids for all groups.
+///
+/// # Examples
+///
+/// ```
+/// use galene::media::Claim;
+///
+/// let first = Claim::new("s1");
+/// assert!(first.is_some());
+/// assert!(Claim::new("s1").is_none(), "s1 is published already");
+/// drop(first);
+/// assert!(Claim::new("s1").is_some());
+/// ```
 pub struct Claim(String);
 
 impl Claim {
@@ -1018,13 +1201,32 @@ impl Drop for Claim {
     }
 }
 
+/// An up connection made from a client's offer, and our answer.
+#[non_exhaustive]
+pub struct Answered {
+    /// The new connection.
+    pub conn: Arc<UpConn>,
+    /// Our answer's SDP.
+    pub answer: String,
+}
+
 /// Builds an up connection from the client's offer and returns it with our answer.
+///
+/// `id` and `label` name the stream, `client_id` and `username` its publisher. `sink` gets the
+/// connection's events. `on_push` is called 200 ms after its tracks arrive, once for tracks that
+/// arrive together, or after two seconds if none do, to offer the stream to the group.
+///
+/// # Errors
+///
+/// If the offer is bigger than a browser's (32 kB, 1024 lines, or a line over 1 kB), has a
+/// section other than audio or video or more than sixteen, if another connection publishes
+/// `id`, or if webrtc can't make the connection or answer the offer.
 #[allow(
     clippy::too_many_arguments,
     reason = "the stream's names, its offer and its two callbacks"
 )]
 pub async fn new_up_conn(
-    cfg: &PcConfig,
+    cfg: &PeerConnectionConfig,
     id: &str,
     label: &str,
     client_id: &str,
@@ -1032,12 +1234,12 @@ pub async fn new_up_conn(
     offer: String,
     sink: EventSink,
     on_push: OnPush,
-) -> Result<(Arc<UpConn>, String)> {
+) -> Result<Answered> {
     check_offer(0, &[], &offer)?;
     let claim =
         Claim::new(id).ok_or_else(|| Error::Other("this stream id is someone else's".into()))?;
     let slot = Arc::new(OnceLock::new());
-    let (gathered_tx, gathered) = tokio::sync::watch::channel(false);
+    let (gathered_tx, gathered) = watch::channel(false);
     let handler = Handler {
         id: id.to_owned(),
         sink,
@@ -1046,13 +1248,13 @@ pub async fn new_up_conn(
         mux_port: None,
     };
     let reports = Reports::default();
-    let (pc, mux_port) = new_pc(cfg, handler, Some(reports.clone())).await?;
+    let (pc, mux_port) = new_peer_connection(cfg, handler, Some(reports.clone())).await?;
     let up = Arc::new(UpConn {
         id: id.to_owned(),
         label: label.to_owned(),
         client_id: client_id.to_owned(),
         username: username.to_owned(),
-        pc: pc.clone(),
+        peer_connection: pc.clone(),
         tracks: Mutex::new(vec![]),
         replace: Mutex::new(String::new()),
         pushed: AtomicBool::new(false),
@@ -1102,7 +1304,7 @@ pub async fn new_up_conn(
     // none ever do, so that subscribers still drop the stream it replaces.
     up.schedule_push_after(Duration::from_secs(2));
     tokio::spawn(remb_loop(Arc::downgrade(&up)));
-    Ok((up, answer))
+    Ok(Answered { conn: up, answer })
 }
 
 /// rid ordering: highest quality first, as Galène expects ("video" takes the first,
@@ -1128,11 +1330,7 @@ async fn read_loop(up: Arc<UpConn>, remote: Arc<dyn TrackRemote>) {
                         let Some(codec) = remote.codec(ssrc).await else {
                             continue;
                         };
-                        let rid = remote
-                            .rid(ssrc)
-                            .await
-                            .map(|r| r.to_string())
-                            .unwrap_or_default();
+                        let rid = remote.rid(ssrc).await.unwrap_or_default();
                         let layered = ["video/vp8", "video/vp9"]
                             .iter()
                             .any(|c| codec.mime_type.eq_ignore_ascii_case(c));
@@ -1176,12 +1374,20 @@ async fn read_loop(up: Arc<UpConn>, remote: Arc<dyn TrackRemote>) {
                     if let Some(sr) = p.as_any().downcast_ref::<SenderReport>()
                         && let Some(l) = layers.get(&sr.ssrc)
                     {
-                        *l.sender_report.lock() = Some((sr.ntp_time, sr.rtp_time));
+                        *l.sender_report.lock() = Some(TimeOffset {
+                            ntp: sr.ntp_time,
+                            rtp: sr.rtp_time,
+                        });
                     }
                 }
             }
             TrackRemoteEvent::OnEnded => break,
-            _ => {}
+            TrackRemoteEvent::OnOpen(_)
+            | TrackRemoteEvent::OnError
+            | TrackRemoteEvent::OnEnding
+            | TrackRemoteEvent::OnMute
+            | TrackRemoteEvent::OnUnmute
+            | _ => {}
         }
     }
 }
@@ -1189,7 +1395,7 @@ async fn read_loop(up: Arc<UpConn>, remote: Arc<dyn TrackRemote>) {
 /// Every second, tell the publisher how much its subscribers can take (sendUpRTCP in Go).
 async fn remb_loop(up: Weak<UpConn>) {
     loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        time::sleep(Duration::from_secs(1)).await;
         let Some(up) = up.upgrade() else { return };
         if up.closed.load(Relaxed) {
             return;
@@ -1224,32 +1430,68 @@ async fn remb_loop(up: Weak<UpConn>) {
 
 // ---------- down connections ----------
 
+/// Which spatial layers of an SVC stream a subscriber gets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SpatialLayers {
+    /// As many as its bitrate allows.
+    #[default]
+    All,
+    /// The lowest only ("video-low" with no simulcast layer to pick).
+    Lowest,
+}
+
+impl SpatialLayers {
+    fn of(limit_sid: &AtomicBool) -> Self {
+        if limit_sid.load(Relaxed) {
+            SpatialLayers::Lowest
+        } else {
+            SpatialLayers::All
+        }
+    }
+}
+
+/// What a down connection needs from its next offer; when requests pile up, the greater wins.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Negotiation {
+    /// No new offer.
     Unneeded,
+    /// A new offer, for tracks added or removed.
     Needed,
+    /// A new offer that restarts ICE, after it failed.
     RestartIce,
 }
 
 /// One published stream sent to one subscriber; owned by the subscriber's session.
 pub struct DownConn {
+    /// The stream's id, the published connection's.
     pub id: String,
+    /// The published stream it carries.
     pub remote: Arc<UpConn>,
-    pub pc: Arc<dyn PeerConnection>,
+    /// The WebRTC connection to the subscriber.
+    pub peer_connection: Arc<dyn PeerConnection>,
+    /// The tracks sent, in the order they were added.
     pub tracks: Vec<DownTrack>,
+    /// What the subscriber asked of this stream in a `requestStream` (`audio`, `video`,
+    /// `video-low`); `None` for what it asks of every stream (`request`).
     pub requested: Option<Vec<String>>,
+    /// The offer to make once the subscriber answers the one in flight.
     pub negotiation: Negotiation,
     have_local_offer: bool,
     pending_ice: Option<Vec<RTCIceCandidateInit>>,
     mux_port: Option<u16>,
 }
 
+/// One published track sent to one subscriber; dropping it stops the forwarding.
 pub struct DownTrack {
+    /// The published track it forwards.
     pub remote: Arc<UpTrack>,
     sender: Arc<dyn RtpSender>,
     sink: Arc<DownSink>,
     /// Handles the subscriber's feedback.
     task: JoinHandle<()>,
+    /// The subscriber's feedback on it, and the layers it gets.
     pub stats: Arc<DownStats>,
     /// "video-low" on an SVC stream: only forward the lowest spatial layer.
     limit_sid: Arc<AtomicBool>,
@@ -1266,8 +1508,19 @@ impl Drop for DownTrack {
 }
 
 impl DownConn {
-    pub async fn new(cfg: &PcConfig, remote: Arc<UpConn>, sink: EventSink) -> Result<Self> {
-        let gathered = tokio::sync::watch::channel(false).0;
+    /// A connection to send the stream `remote` to a subscriber, without tracks yet:
+    /// [`DownConn::replace_tracks`] adds them, and [`DownConn::negotiate`] makes the offer. `sink`
+    /// gets the connection's events.
+    ///
+    /// # Errors
+    ///
+    /// If webrtc can't make the connection.
+    pub async fn try_new(
+        cfg: &PeerConnectionConfig,
+        remote: Arc<UpConn>,
+        sink: EventSink,
+    ) -> Result<Self> {
+        let gathered = watch::channel(false).0;
         let handler = Handler {
             id: remote.id.clone(),
             sink,
@@ -1275,11 +1528,11 @@ impl DownConn {
             gathered,
             mux_port: None,
         };
-        let (pc, mux_port) = new_pc(cfg, handler, None).await?;
+        let (pc, mux_port) = new_peer_connection(cfg, handler, None).await?;
         Ok(DownConn {
             id: remote.id.clone(),
             remote,
-            pc,
+            peer_connection: pc,
             tracks: vec![],
             requested: None,
             negotiation: Negotiation::Unneeded,
@@ -1289,15 +1542,20 @@ impl DownConn {
         })
     }
 
-    /// Makes this connection carry exactly `wanted`; true if anything changed.
+    /// Makes this connection carry exactly `wanted`, with these spatial layers of an SVC
+    /// stream; true if anything changed, and a new offer is then needed.
+    ///
+    /// # Errors
+    ///
+    /// If a track's codec isn't one of Galène's, or webrtc can't add or remove a track.
     pub async fn replace_tracks(
         &mut self,
         wanted: &[Arc<UpTrack>],
-        limit_sid: bool,
+        layers: SpatialLayers,
     ) -> Result<bool> {
         let changed = self.replace_tracks_inner(wanted).await?;
         for t in &self.tracks {
-            t.limit_sid.store(limit_sid, Relaxed);
+            t.limit_sid.store(layers == SpatialLayers::Lowest, Relaxed);
         }
         Ok(changed)
     }
@@ -1314,7 +1572,7 @@ impl DownConn {
                 continue;
             }
             let t = self.tracks.remove(i);
-            self.pc.remove_track(&t.sender).await?;
+            self.peer_connection.remove_track(&t.sender).await?;
             changed = true;
         }
         for w in wanted {
@@ -1329,7 +1587,7 @@ impl DownConn {
 
     async fn add_track(&mut self, remote: Arc<UpTrack>) -> Result<()> {
         let codec = RTCRtpCodec {
-            rtcp_feedback: feedback(remote.kind == RtpCodecKind::Video),
+            rtcp_feedback: feedback(remote.kind),
             ..remote.codec.clone()
         };
         let pt = codec_payload_type(&codec.mime_type, &codec.sdp_fmtp_line)
@@ -1365,7 +1623,7 @@ impl DownConn {
             ..Default::default()
         };
         let transceiver = self
-            .pc
+            .peer_connection
             .add_transceiver_from_track(local.clone(), Some(init))
             .await?;
         // RED carries Opus frames: offered alone, the subscriber would refuse the section.
@@ -1400,7 +1658,7 @@ impl DownConn {
             stats: stats.clone(),
             limit_sid: limit_sid.clone(),
             state: Mutex::new(SinkState::default()),
-            bound: tokio::sync::Notify::new(),
+            bound: Notify::new(),
         });
         remote.sinks.lock().push(sink.clone());
         let task = tokio::spawn(read_feedback(remote.clone(), sink.clone()));
@@ -1417,6 +1675,10 @@ impl DownConn {
 
     /// Returns an offer to send, restarting ICE if `want` is [`Negotiation::RestartIce`], or None
     /// if one is already in flight (the answer will trigger the next round).
+    ///
+    /// # Errors
+    ///
+    /// If webrtc can't make the offer or set it as the local description.
     pub async fn negotiate(&mut self, want: Negotiation) -> Result<Option<String>> {
         if self.have_local_offer {
             self.negotiation = self.negotiation.max(want);
@@ -1424,40 +1686,55 @@ impl DownConn {
         }
         self.negotiation = Negotiation::Unneeded;
         let offer = self
-            .pc
+            .peer_connection
             .create_offer(Some(RTCOfferOptions {
                 ice_restart: want == Negotiation::RestartIce,
             }))
             .await?;
         let sdp = offer.sdp.clone();
-        self.pc.set_local_description(offer).await?;
+        self.peer_connection.set_local_description(offer).await?;
         self.have_local_offer = true;
         Ok(Some(sdp_out(self.mux_port, sdp)))
     }
 
+    /// Applies the subscriber's answer `sdp` to the offer in flight, then the ICE candidates that
+    /// came before it.
+    ///
+    /// # Errors
+    ///
+    /// If the answer is bigger than a browser's (32 kB, 1024 lines, or a line over 1 kB), or
+    /// webrtc can't apply it.
     pub async fn got_answer(&mut self, sdp: String) -> Result<()> {
         check_sdp(&sdp)?;
-        self.pc
+        self.peer_connection
             .set_remote_description(RTCSessionDescription::answer(sdp)?)
             .await?;
         self.have_local_offer = false;
         for c in self.pending_ice.take().unwrap_or_default() {
-            let _ = self.pc.add_ice_candidate(c).await;
+            let _ = self.peer_connection.add_ice_candidate(c).await;
         }
         Ok(())
     }
 
+    /// Adds an ICE candidate from the subscriber; one that comes before its first answer waits
+    /// for it.
+    ///
+    /// # Errors
+    ///
+    /// If the candidate is longer than a browser's (1 kB), if 64 already wait for the answer, or
+    /// if webrtc refuses it.
     pub async fn add_ice_candidate(&mut self, candidate: RTCIceCandidateInit) -> Result<()> {
         check_candidate(&candidate, self.pending_ice.as_ref().map_or(0, Vec::len))?;
         if let Some(pending) = self.pending_ice.as_mut() {
             pending.push(candidate);
             return Ok(());
         }
-        self.pc.add_ice_candidate(candidate).await
+        self.peer_connection.add_ice_candidate(candidate).await
     }
 
+    /// Closes the connection, and frees its port on the mux.
     pub async fn close(self) {
-        let pc = self.pc.clone();
+        let pc = self.peer_connection.clone();
         mux_release(self.mux_port);
         drop(self);
         let _ = pc.close().await;
@@ -1468,7 +1745,7 @@ impl DownConn {
 /// (layerInfo, rtpDownTrack.Write and adjustLayer in Go).
 #[derive(Default)]
 struct Layers {
-    map: galene_rtputil::packetmap::Map,
+    map: packetmap::Map,
     sid: u8,
     wanted_sid: u8,
     max_sid: u8,
@@ -1479,7 +1756,8 @@ struct Layers {
 
 impl Layers {
     /// Steps one layer towards what the subscriber can take; prefers temporal layers.
-    fn adjust(&mut self, limit_sid: bool, max: u64, rate: u64) {
+    fn adjust(&mut self, layers: SpatialLayers, max: u64, rate: u64) {
+        let limit_sid = layers == SpatialLayers::Lowest;
         if rate < max * 7 / 8 {
             if limit_sid && self.wanted_sid != 0 {
                 self.wanted_sid = 0;
@@ -1497,7 +1775,7 @@ impl Layers {
         }
     }
 
-    fn info(&self, limit_sid: bool) -> LayerInfo {
+    fn info(&self, layers: SpatialLayers) -> LayerInfo {
         LayerInfo {
             sid: self.sid,
             wanted_sid: self.wanted_sid,
@@ -1505,7 +1783,7 @@ impl Layers {
             tid: self.tid,
             wanted_tid: self.wanted_tid,
             max_tid: self.max_tid,
-            limit_sid,
+            limit_sid: layers == SpatialLayers::Lowest,
         }
     }
 
@@ -1518,10 +1796,10 @@ impl Layers {
         p: rtp::Packet,
         up: &UpTrack,
         stats: &DownStats,
-        limit_sid: bool,
+        layers: SpatialLayers,
     ) -> Option<rtp::Packet> {
-        let p = self.process_inner(f, p, up, stats, limit_sid);
-        stats.set_layer_info(self.info(limit_sid));
+        let p = self.process_inner(f, p, up, stats, layers);
+        stats.set_layer_info(self.info(layers));
         p
     }
 
@@ -1531,8 +1809,9 @@ impl Layers {
         mut p: rtp::Packet,
         up: &UpTrack,
         stats: &DownStats,
-        limit_sid: bool,
+        layers: SpatialLayers,
     ) -> Option<rtp::Packet> {
+        let limit_sid = layers == SpatialLayers::Lowest;
         if limit_sid {
             self.wanted_sid = 0;
         }
@@ -1556,8 +1835,8 @@ impl Layers {
                 self.max_sid = f.sid;
             }
             self.adjust(
-                limit_sid,
-                stats.get_max_bitrate().0,
+                layers,
+                stats.bitrate_limit().bitrate,
                 stats.rate.estimate() * 8,
             );
         }
@@ -1591,14 +1870,8 @@ impl Layers {
             let mut buf = Vec::with_capacity(12 + p.payload.len());
             buf.extend_from_slice(&[0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
             buf.extend_from_slice(&p.payload);
-            if galene_rtputil::codecs::rewrite_packet(
-                &up.codec.mime_type,
-                &mut buf,
-                false,
-                seqno,
-                pid_delta,
-            )
-            .is_ok()
+            if codecs::rewrite_packet(&up.codec.mime_type, &mut buf, false, seqno, pid_delta)
+                .is_ok()
             {
                 p.payload = buf.split_off(12).into();
             }
@@ -1617,7 +1890,7 @@ struct DownSink {
     limit_sid: Arc<AtomicBool>,
     state: Mutex<SinkState>,
     /// Signalled when writes start succeeding, so that `read_feedback` starts reading.
-    bound: tokio::sync::Notify,
+    bound: Notify,
 }
 
 #[derive(Default)]
@@ -1630,6 +1903,8 @@ impl DownSink {
     /// Hands one packet to the subscriber's connection; false if the track isn't bound
     /// yet or the connection is backed up.
     fn write(&self, mut p: rtp::Packet) -> bool {
+        use futures_util::FutureExt;
+
         p.header.ssrc = self.ssrc;
         p.header.payload_type = self.pt;
         // Header extension ids belong to the publisher's leg.
@@ -1646,7 +1921,7 @@ impl DownSink {
 
     fn push(&self, up: &UpTrack, p: &rtp::Packet, flags: Option<Flags>) {
         let mut st = self.state.lock();
-        let limit_sid = self.limit_sid.load(Relaxed);
+        let layers = SpatialLayers::of(&self.limit_sid);
         if !st.bound {
             // Until the subscriber's transceiver is bound, writes fail. Probe with
             // the start of the cached keyframe so the subscriber can decode at once.
@@ -1662,8 +1937,7 @@ impl DownSink {
                 Some(b) => {
                     for q in b.into_iter().skip(1) {
                         let q = if up.layered {
-                            st.layers
-                                .process(up.flags(&q), q, up, &self.stats, limit_sid)
+                            st.layers.process(up.flags(&q), q, up, &self.stats, layers)
                         } else {
                             Some(q)
                         };
@@ -1677,8 +1951,7 @@ impl DownSink {
             return;
         }
         let q = if up.layered {
-            st.layers
-                .process(flags, p.clone(), up, &self.stats, limit_sid)
+            st.layers.process(flags, p.clone(), up, &self.stats, layers)
         } else {
             Some(p.clone())
         };
@@ -1716,22 +1989,28 @@ async fn read_feedback(up: Arc<UpTrack>, sink: Arc<DownSink>) {
                 } else if let Some(remb) = a.downcast_ref::<ReceiverEstimatedMaximumBitrate>() {
                     stats.max_remb_bitrate.set((remb.bitrate + 0.5) as u64);
                 } else if let Some(rr) = a.downcast_ref::<ReceiverReport>() {
-                    for r in rr.reports.iter().filter(|r| r.ssrc == ssrc) {
-                        *stats.loss.lock() = (r.fraction_lost, r.jitter);
+                    for r in &rr.reports {
+                        if r.ssrc != ssrc {
+                            continue;
+                        }
+                        *stats.reception.lock() = Reception {
+                            fraction_lost: r.fraction_lost,
+                            jitter: r.jitter,
+                        };
                         stats.update_rate(r.fraction_lost);
                         adjust = true;
                     }
                 }
             }
             if adjust && up.layered {
-                let limit_sid = sink.limit_sid.load(Relaxed);
+                let layers = SpatialLayers::of(&sink.limit_sid);
                 let mut st = sink.state.lock();
                 st.layers.adjust(
-                    limit_sid,
-                    stats.get_max_bitrate().0,
+                    layers,
+                    stats.bitrate_limit().bitrate,
                     stats.rate.estimate() * 8,
                 );
-                stats.set_layer_info(st.layers.info(limit_sid));
+                stats.set_layer_info(st.layers.info(layers));
             }
         }
         // Unbound (renegotiated away): the next packet probes again.
@@ -1763,16 +2042,16 @@ mod tests {
     fn a_viewers_estimate_limits_a_camera_not_a_screen() {
         let camera = DownStats::default();
         camera.max_remb_bitrate.set(150_000);
-        assert_eq!(camera.get_max_bitrate().0, 150_000);
+        assert_eq!(camera.bitrate_limit().bitrate, 150_000);
         let screen = DownStats {
             screen: true,
             ..Default::default()
         };
         screen.max_remb_bitrate.set(150_000);
-        assert_eq!(screen.get_max_bitrate().0, 512 * 1024);
+        assert_eq!(screen.bitrate_limit().bitrate, 512 * 1024);
         // Loss still does: 20 % lost takes a tenth off.
         screen.update_rate(51);
-        assert_eq!(screen.get_max_bitrate().0, 512_000 * (512 - 51) / 512);
+        assert_eq!(screen.bitrate_limit().bitrate, 512_000 * (512 - 51) / 512);
     }
 
     #[test]
@@ -1817,7 +2096,7 @@ mod tests {
         let fits = |sdp: String| check_sdp(&sdp).is_ok();
         // As many lines as can be, split at \n as webrtc does: a bare \r joins lines into a long one.
         assert!(fits("a=x\r\n".repeat(MAX_SDP_LINES)));
-        assert!(!fits("a=x\r\n".repeat(MAX_SDP_LINES) + "a=x"));
+        assert!(!fits(format!("{}a=x", "a=x\r\n".repeat(MAX_SDP_LINES))));
         assert!(!fits("a=x\r".repeat(MAX_SDP_LINES)));
         // As long as can be, no line longer than a candidate.
         let line = format!("a=candidate:{}\r\n", "f".repeat(MAX_CANDIDATE_LEN - 12));
@@ -1836,4 +2115,8 @@ mod tests {
 
 #[cfg(test)]
 #[path = "../../../tests/galene/rtpconn/rtpconn_test.rs"]
+#[expect(
+    deprecated,
+    reason = "Galène's test calls get_max_bitrate and get_layer_info, as Go's GetMaxBitrate"
+)]
 mod galene_rtpconn_test;

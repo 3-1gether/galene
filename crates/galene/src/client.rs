@@ -1,27 +1,38 @@
 //! A browser speaking Galène's protocol over WebSocket (rtpconn/webclient.go).
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant, SystemTime};
+use std::{env, fmt};
 
 use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket};
+use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
-use serde_json::{Map, Value, json};
-use tokio::sync::mpsc;
-
-use crate::config::Creds;
-use crate::group::{self, ChatEntry, Client, Group, JoinError, StatusFor};
-use crate::media::{DownConn, EventSink, Negotiation, PcEvent, UpConn, UpTrack, new_up_conn};
-use crate::protocol::{Message, PROTOCOL_VERSION, now, random_id};
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
+use serde_json::{Map, Value, json};
+use tokio::sync::{mpsc, oneshot};
+use tokio::{task, time};
+use webrtc::error;
 
-/// TWOGETHER_DEBUG=1 logs the signalling messages of every client.
-static DEBUG: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("TWOGETHER_DEBUG").is_some());
+use crate::config::{self, ClientCredentials};
+#[cfg(feature = "recording")]
+use crate::disk;
+use crate::group::{self, ChatEntry, Client, Group, JoinError, StatusFor};
+use crate::media::{
+    self, Answered, DownConn, EventSink, Negotiation, PeerConnectionConfig, PeerConnectionEvent,
+    SpatialLayers, UpConn, UpTrack,
+};
+use crate::protocol::{self, Message, PROTOCOL_VERSION};
+use crate::stats;
+
+/// `TWOGETHER_DEBUG=1` logs the signalling messages of every client.
+static DEBUG: LazyLock<bool> = LazyLock::new(|| env::var_os("TWOGETHER_DEBUG").is_some());
 
 /// Streams a connection may publish at once (a camera, a screen, a few more): each takes ports
 /// and open files, so without a limit one client could use up the server's. Go has none.
@@ -48,11 +59,11 @@ const MAX_QUEUED: usize = 4 << 20;
 /// Why a stream couldn't be set up, as the client is told: our refusal, or WebRTC's error.
 enum StreamError {
     Refused(&'static str),
-    WebRtc(webrtc::error::Error),
+    WebRtc(error::Error),
 }
 
-impl std::fmt::Display for StreamError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for StreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StreamError::Refused(m) => f.write_str(m),
             StreamError::WebRtc(e) => e.fmt(f),
@@ -66,8 +77,8 @@ impl From<&'static str> for StreamError {
     }
 }
 
-impl From<webrtc::error::Error> for StreamError {
-    fn from(e: webrtc::error::Error) -> Self {
+impl From<error::Error> for StreamError {
+    fn from(e: error::Error) -> Self {
         StreamError::WebRtc(e)
     }
 }
@@ -107,7 +118,7 @@ enum Action {
         username: Option<String>,
         message: String,
     },
-    Stats(tokio::sync::oneshot::Sender<Value>),
+    Stats(oneshot::Sender<Value>),
     /// The client can't keep up: its writer gave up, or too much waits for it.
     Gone,
 }
@@ -133,6 +144,8 @@ struct State {
     group: Option<Arc<Group>>,
 }
 
+/// A browser in a group, over a WebSocket speaking Galène's protocol: the [`Client`] that
+/// [`serve`] makes for each connection, its session running in a task of its own.
 pub struct WebClient {
     id: String,
     addr: SocketAddr,
@@ -192,7 +205,7 @@ impl WebClient {
     fn action(&self, a: Action) {
         let _ = self.actions.send(a);
     }
-    fn pc_config(&self) -> crate::media::PcConfig {
+    fn peer_connection_config(&self) -> PeerConnectionConfig {
         let group = self.group();
         let mut codecs = group
             .as_ref()
@@ -203,19 +216,19 @@ impl WebClient {
         {
             codecs = (crate::app().codecs)(&g.name);
         }
-        crate::server().pc_config(codecs)
+        crate::server().peer_connection_config(codecs)
     }
     fn sink(self: &Arc<Self>) -> EventSink {
         let client = self.clone();
         Arc::new(move |e| match e {
-            PcEvent::Ice { id, candidate } => {
+            PeerConnectionEvent::Ice { id, candidate } => {
                 client.write(&Message {
                     id,
                     candidate: Some(candidate),
                     ..Message::new("ice")
                 });
             }
-            PcEvent::Failed { id } => client.action(Action::ConnFailed(id)),
+            PeerConnectionEvent::Failed { id } => client.action(Action::ConnFailed(id)),
         })
     }
 }
@@ -313,13 +326,11 @@ impl Client for WebClient {
             message: message.into(),
         });
     }
-    fn warn(&self, oponly: bool, message: &str) {
-        if !oponly || self.has("op") {
-            self.write(&user_message("warning", &self.id, message));
-        }
+    fn warn(&self, message: &str) {
+        self.write(&user_message("warning", &self.id, message));
     }
-    fn stats(&self) -> Option<tokio::sync::oneshot::Receiver<Value>> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
+    fn stats(&self) -> Option<oneshot::Receiver<Value>> {
+        let (tx, rx) = oneshot::channel();
         self.action(Action::Stats(tx));
         Some(rx)
     }
@@ -336,11 +347,14 @@ struct Session {
     down: HashMap<String, DownConn>,
 }
 
-/// Runs one WebSocket connection to completion (StartClient in Go).
+/// Runs one WebSocket connection to completion (`StartClient` in Go).
+///
+/// `addr` is the peer's address, which operators may ask for (the `identify` user action), and
+/// `sender` whom wrong passwords count against ([`crate::web::sender`]).
 pub async fn serve(ws: WebSocket, addr: SocketAddr, sender: Option<IpAddr>) {
     let (mut sink, mut stream) = ws.split();
     let first: Result<Option<Result<WsMessage, axum::Error>>, _> =
-        tokio::time::timeout(Duration::from_secs(15), stream.next()).await;
+        time::timeout(Duration::from_secs(15), stream.next()).await;
     let Ok(Some(Ok(WsMessage::Text(text)))) = first else {
         return;
     };
@@ -355,7 +369,6 @@ pub async fn serve(ws: WebSocket, addr: SocketAddr, sender: Option<IpAddr>) {
             return;
         }
     };
-    let version_error = !hello.version.iter().any(|v| v == PROTOCOL_VERSION);
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
     let (act_tx, act_rx) = mpsc::unbounded_channel();
@@ -382,7 +395,7 @@ pub async fn serve(ws: WebSocket, addr: SocketAddr, sender: Option<IpAddr>) {
                     WsMessage::Text(t.into())
                 }
                 Out::Close(code, reason) => {
-                    let _ = tokio::time::timeout(
+                    let _ = time::timeout(
                         within,
                         sink.send(WsMessage::Close(Some(CloseFrame {
                             code,
@@ -393,12 +406,12 @@ pub async fn serve(ws: WebSocket, addr: SocketAddr, sender: Option<IpAddr>) {
                     break;
                 }
             };
-            match tokio::time::timeout(within, sink.send(msg)).await {
+            match time::timeout(within, sink.send(msg)).await {
                 Ok(Ok(())) => {}
                 _ => break,
             }
         }
-        let _ = tokio::time::timeout(within, sink.close()).await;
+        let _ = time::timeout(within, sink.close()).await;
         // Its session ends with it, as Go's does when this closes the connection.
         let _ = act_tx.send(Action::Gone);
     });
@@ -409,7 +422,7 @@ pub async fn serve(ws: WebSocket, addr: SocketAddr, sender: Option<IpAddr>) {
         up: HashMap::new(),
         down: HashMap::new(),
     };
-    let end = session.run(&mut stream, act_rx, version_error).await;
+    let end = session.run(&mut stream, act_rx, &hello.version).await;
     session.leave_group().await;
 
     let id = client.id.clone();
@@ -448,7 +461,7 @@ pub async fn serve(ws: WebSocket, addr: SocketAddr, sender: Option<IpAddr>) {
     let _ = writer.await;
 }
 
-type WsStream = futures_util::stream::SplitStream<WebSocket>;
+type WsStream = SplitStream<WebSocket>;
 
 impl Session {
     fn me(&self) -> Arc<dyn Client> {
@@ -467,20 +480,20 @@ impl Session {
         &mut self,
         stream: &mut WsStream,
         mut actions: mpsc::UnboundedReceiver<Action>,
-        version_error: bool,
+        versions: &[String],
     ) -> End {
         self.write(&Message {
             version: vec![PROTOCOL_VERSION.into()],
             ..Message::new("handshake")
         });
-        if version_error {
+        if !versions.iter().any(|v| v == PROTOCOL_VERSION) {
             self.write(&user_message(
                 "warning",
                 &self.client.id,
                 "This client is using an unknown protocol version.\nPerhaps it needs upgrading?\nTrying to continue, things may break.",
             ));
         }
-        let mut ticker = tokio::time::interval(Duration::from_secs(10));
+        let mut ticker = time::interval(Duration::from_secs(10));
         let mut last_read = Instant::now();
         let mut last_in_group = Instant::now();
         loop {
@@ -548,13 +561,13 @@ impl Session {
             let me = self.client.id.clone();
             let on_push = Box::new(move |up: &Arc<UpConn>| {
                 let replace = up.take_replace();
-                for c in g.get_clients(Some(&me)) {
+                for c in g.clients(Some(&me)) {
                     c.push_conn(&g, &up.id, Some(up.clone()), up.tracks(), &replace);
                 }
             });
             let username = self.client.username();
-            let (up, answer) = new_up_conn(
-                &self.client.pc_config(),
+            let Answered { conn: up, answer } = media::new_up_conn(
+                &self.client.peer_connection_config(),
                 id,
                 label,
                 &self.client.id,
@@ -572,7 +585,7 @@ impl Session {
             if let Some(up) = self.up.get(id) {
                 up.set_replace(replace);
             }
-            self.del_up_conn(replace, false).await;
+            self.close_up_conn(replace).await;
         }
         self.write(&Message {
             id: id.into(),
@@ -582,19 +595,26 @@ impl Session {
         Ok(())
     }
 
-    /// Closes one of our published streams; `push` tells the subscribers.
-    async fn del_up_conn(&mut self, id: &str, push: bool) -> bool {
-        let Some(up) = self.up.remove(id) else {
+    /// Closes one of our published streams and tells the subscribers; false if there is none.
+    async fn delete_up_conn(&mut self, id: &str) -> bool {
+        let Some(replace) = self.close_up_conn(id).await else {
             return false;
         };
-        let replace = up.replace();
-        up.close().await;
-        if push && let Some(g) = self.client.group() {
-            for c in g.get_clients(Some(&self.client.id)) {
+        if let Some(g) = self.client.group() {
+            for c in g.clients(Some(&self.client.id)) {
                 c.push_conn(&g, id, None, vec![], &replace);
             }
         }
         true
+    }
+
+    /// Closes one of our published streams without telling the subscribers: the id of the
+    /// stream it replaced, or `None` if there is none.
+    async fn close_up_conn(&mut self, id: &str) -> Option<String> {
+        let up = self.up.remove(id)?;
+        let replace = up.replace();
+        up.close().await;
+        Some(replace)
     }
 
     fn fail_up_conn(&self, id: &str, message: &str) {
@@ -643,7 +663,7 @@ impl Session {
         replace: &str,
     ) {
         let mut wanted = vec![];
-        let mut limit_sid = false;
+        let mut layers = SpatialLayers::All;
         if let Some(up) = &up {
             let old = self.down.get(if replace.is_empty() {
                 up.id.as_str()
@@ -655,7 +675,7 @@ impl Session {
                 .or_else(|| self.requested.get(&up.label).cloned())
                 .or_else(|| self.requested.get("").cloned())
                 .unwrap_or_default();
-            (wanted, limit_sid) = requested_tracks(&req, tracks);
+            (wanted, layers) = requested_tracks(&req, tracks);
         }
         if !replace.is_empty()
             && let Some(old) = self.down.remove(replace)
@@ -664,7 +684,7 @@ impl Session {
         }
         let mut replace = replace.to_owned();
         if let (Some(up), false) = (up, wanted.is_empty()) {
-            match self.offer_down(id, up, &wanted, limit_sid, &replace).await {
+            match self.offer_down(id, up, &wanted, layers, &replace).await {
                 Ok(sent) => {
                     if sent {
                         replace.clear();
@@ -686,7 +706,7 @@ impl Session {
         id: &str,
         up: Arc<UpConn>,
         wanted: &[Arc<UpTrack>],
-        limit_sid: bool,
+        layers: SpatialLayers,
         replace: &str,
     ) -> Result<bool, StreamError> {
         if self.up.contains_key(&up.id) {
@@ -694,11 +714,16 @@ impl Session {
         }
         let down = match self.down.entry(id.to_owned()) {
             Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => {
-                e.insert(DownConn::new(&self.client.pc_config(), up, self.client.sink()).await?)
-            }
+            Entry::Vacant(e) => e.insert(
+                DownConn::try_new(
+                    &self.client.peer_connection_config(),
+                    up,
+                    self.client.sink(),
+                )
+                .await?,
+            ),
         };
-        if !down.replace_tracks(wanted, limit_sid).await? {
+        if !down.replace_tracks(wanted, layers).await? {
             return Ok(false);
         }
         if let Some(sdp) = down.negotiate(Negotiation::Needed).await? {
@@ -745,7 +770,7 @@ impl Session {
     /// Asks everyone else to (re)send us their streams.
     fn request_all(&self, id: &str) {
         let Some(g) = self.client.group() else { return };
-        for c in g.get_clients(Some(&self.client.id)) {
+        for c in g.clients(Some(&self.client.id)) {
             c.request_conns(self.me(), &g, id);
         }
     }
@@ -754,12 +779,12 @@ impl Session {
         let Some(g) = self.client.group() else { return };
         let ids: Vec<String> = self.up.keys().cloned().collect();
         for id in ids {
-            self.del_up_conn(&id, true).await;
+            self.delete_up_conn(&id).await;
         }
         for (_, down) in self.down.drain() {
             down.close().await;
         }
-        group::del_client(&g, self.client.as_ref());
+        group::delete_client(&g, self.client.as_ref());
         let mut s = self.client.state.lock();
         s.permissions.clear();
         s.data.clear();
@@ -820,7 +845,7 @@ impl Session {
                 };
                 let (owner, up_id) = (down.remote.client_id.clone(), down.remote.id.clone());
                 if let Some(g) = self.client.group()
-                    && let Some(c) = g.get_client(&owner)
+                    && let Some(c) = g.client(&owner)
                 {
                     c.request_conns(self.me(), &g, &up_id);
                 }
@@ -831,7 +856,7 @@ impl Session {
                 }
                 if !has("present") {
                     if !m.replace.is_empty() {
-                        self.del_up_conn(&m.replace, true).await;
+                        self.delete_up_conn(&m.replace).await;
                     }
                     self.write(&Message {
                         id: m.id.clone(),
@@ -861,7 +886,7 @@ impl Session {
                 if m.id.is_empty() {
                     return Err(End::Protocol("empty id".into()));
                 }
-                self.del_up_conn(&m.id, true).await;
+                self.delete_up_conn(&m.id).await;
             }
             "abort" => {
                 if m.id.is_empty() {
@@ -913,7 +938,7 @@ impl Session {
             Err(JoinError::User("too much data".into()))
         } else {
             self.client.state.lock().data = data;
-            let creds = Creds {
+            let creds = ClientCredentials {
                 username: m.username.clone(),
                 password: m.password.clone(),
                 token: m.token.clone(),
@@ -921,7 +946,7 @@ impl Session {
                 sender: self.client.sender,
             };
             // Password hashing may be slow; don't stall the other tasks on this thread.
-            tokio::task::block_in_place(|| group::add_client(&m.group, self.me(), Some(creds)))
+            task::block_in_place(|| group::add_client(&m.group, self.me(), Some(creds)))
         };
         let g = match joined {
             Ok(g) => g,
@@ -931,7 +956,7 @@ impl Session {
                     JoinError::DuplicateUsername(s) => ("duplicate-username", s),
                     JoinError::NotAuthorised(why) => {
                         log::info!("join {:?}: {why}", m.group); // quoted: anyone picks the name
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        time::sleep(Duration::from_millis(200)).await;
                         ("", "not authorised".into())
                     }
                     JoinError::NotFound => ("", "group does not exist".into()),
@@ -955,7 +980,7 @@ impl Session {
         };
         let redirect = g.description().redirect.clone();
         if !redirect.is_empty() {
-            group::del_client(&g, self.client.as_ref());
+            group::delete_client(&g, self.client.as_ref());
             self.write(&Message {
                 kind: "redirect".into(),
                 group: m.group,
@@ -983,15 +1008,15 @@ impl Session {
         }
         let mut id = m.id.clone();
         if m.typ == "chat" && m.dest.is_empty() && id.is_empty() {
-            id = random_id();
+            id = protocol::random_id();
         }
-        let time = now();
+        let time = protocol::now();
         if m.typ == "chat" && m.dest.is_empty() {
             g.add_to_chat_history(ChatEntry {
                 id: id.clone(),
                 source: m.source.clone(),
                 user: m.username.clone(),
-                time: std::time::SystemTime::now(),
+                time: SystemTime::now(),
                 kind: m.kind.clone(),
                 value: m.value.clone(),
             });
@@ -1011,11 +1036,11 @@ impl Session {
         };
         if m.dest.is_empty() {
             let except = out.noecho.then_some(self.client.id.as_str());
-            for c in g.get_clients(except) {
+            for c in g.clients(except) {
                 c.send(&out);
             }
         } else {
-            match g.get_client(&m.dest) {
+            match g.client(&m.dest) {
                 None => self.error("user unknown"),
                 Some(c) => {
                     if !c.send(&out) {
@@ -1072,7 +1097,7 @@ impl Session {
                     privileged: true,
                     ..Message::new("usermessage")
                 };
-                for c in g.get_clients(None) {
+                for c in g.clients(None) {
                     c.send(&out);
                 }
             }
@@ -1093,16 +1118,16 @@ impl Session {
                         Ok(())
                     };
                 }
-                if g.get_clients(None).iter().any(|c| c.is_recorder()) {
+                if g.clients(None).iter().any(|c| c.is_recorder()) {
                     return {
                         self.error("already recording");
                         Ok(())
                     };
                 }
                 #[cfg(feature = "recording")]
-                match crate::disk::start(&g) {
+                match disk::start(&g) {
                     Ok(disk) => {
-                        for c in g.get_clients(Some(&disk.id())) {
+                        for c in g.clients(Some(&disk.id())) {
                             c.request_conns(disk.clone(), &g, "");
                         }
                     }
@@ -1118,9 +1143,11 @@ impl Session {
                         Ok(())
                     };
                 }
-                for c in g.get_clients(None).into_iter().filter(|c| c.is_recorder()) {
-                    c.close();
-                    group::del_client(&g, c.as_ref());
+                for c in g.clients(None) {
+                    if c.is_recorder() {
+                        c.close();
+                        group::delete_client(&g, c.as_ref());
+                    }
                 }
             }
             "subgroups" => {
@@ -1133,7 +1160,7 @@ impl Session {
                 self.write(&Message {
                     kind: "subgrouplist".into(),
                     dest: self.client.id.clone(),
-                    time: now(),
+                    time: protocol::now(),
                     value: Some(json!(group::subgroups(&g.name))),
                     ..Message::new("usermessage")
                 });
@@ -1161,14 +1188,11 @@ impl Session {
                 };
                 let perms = self.client.permissions();
                 let result = match m.kind.as_str() {
-                    "maketoken" => crate::config::make_token(
-                        &g,
-                        &self.client.username(),
-                        &perms,
-                        m.value.as_ref(),
-                    ),
-                    "edittoken" => crate::config::edit_token(&perms, m.value.as_ref()),
-                    _ => crate::config::list_tokens(&g, &perms),
+                    "maketoken" => {
+                        config::make_token(&g, &self.client.username(), &perms, m.value.as_ref())
+                    }
+                    "edittoken" => config::edit_token(&perms, m.value.as_ref()),
+                    _ => config::list_tokens(&g, &perms),
                 };
                 let (error, value) = match result {
                     Ok(v) => (String::new(), v),
@@ -1200,7 +1224,7 @@ impl Session {
                         Ok(())
                     };
                 }
-                match g.get_client(&m.dest) {
+                match g.client(&m.dest) {
                     None => self.error("no such user"),
                     Some(c) => change_permissions(c.as_ref(), &m.kind),
                 }
@@ -1212,7 +1236,7 @@ impl Session {
                         Ok(())
                     };
                 }
-                let Some(d) = g.get_client(&m.dest) else {
+                let Some(d) = g.client(&m.dest) else {
                     return {
                         self.error("client not found");
                         Ok(())
@@ -1227,13 +1251,10 @@ impl Session {
                 if let Some(a) = d.addr() {
                     value.insert("address".into(), json!(a.to_string()));
                 }
-                d.warn(
-                    false,
-                    &format!(
-                        "Your IP address has been communicated to user {}.",
-                        self.client.username()
-                    ),
-                );
+                d.warn(&format!(
+                    "Your IP address has been communicated to user {}.",
+                    self.client.username()
+                ));
                 self.write(&Message {
                     kind: "userinfo".into(),
                     privileged: true,
@@ -1249,7 +1270,7 @@ impl Session {
                     };
                 }
                 let message = m.value.as_ref().and_then(Value::as_str).unwrap_or_default();
-                match g.get_client(&m.dest) {
+                match g.client(&m.dest) {
                     None => self.error("no such user"),
                     Some(c) => c.kick(&m.source, m.username.as_deref(), message),
                 }
@@ -1281,13 +1302,13 @@ impl Session {
                         Ok(())
                     };
                 }
-                self.client.state.lock().data = data.clone();
+                self.client.state.lock().data.clone_from(&data);
                 let (id, user, perms) = (
                     self.client.id.clone(),
                     self.client.username(),
                     self.client.permissions(),
                 );
-                for c in g.get_clients(None) {
+                for c in g.clients(None) {
                     c.push_client(&g.name, "change", &id, &user, &perms, &data);
                 }
             }
@@ -1303,11 +1324,11 @@ impl Session {
             Action::Stats(reply) => {
                 let mut up = vec![];
                 for u in self.up.values() {
-                    up.push(crate::stats::up(u).await);
+                    up.push(stats::up(u).await);
                 }
                 let mut down = vec![];
                 for d in self.down.values() {
-                    down.push(crate::stats::down(d).await);
+                    down.push(stats::down(d).await);
                 }
                 let mut v = json!({ "id": self.client.id });
                 if !up.is_empty() {
@@ -1339,8 +1360,16 @@ impl Session {
                     .group()
                     .is_some_and(|mine| Arc::ptr_eq(&mine, &g))
                 {
-                    for up in self.up.values().filter(|u| id.is_empty() || u.id == id) {
-                        target.push_conn(&g, &up.id, Some(up.clone()), up.tracks(), &up.replace());
+                    for up in self.up.values() {
+                        if id.is_empty() || up.id == id {
+                            target.push_conn(
+                                &g,
+                                &up.id,
+                                Some(up.clone()),
+                                up.tracks(),
+                                &up.replace(),
+                            );
+                        }
                     }
                 }
             }
@@ -1409,7 +1438,7 @@ impl Session {
                     source: e.source,
                     username: e.user,
                     time: jiff::Timestamp::try_from(e.time)
-                        .map(crate::protocol::rfc3339)
+                        .map(protocol::rfc3339)
                         .unwrap_or_default(),
                     value: e.value,
                     kind: e.kind,
@@ -1462,7 +1491,7 @@ impl Session {
         if !self.client.has("present") {
             let ids: Vec<String> = self.up.keys().cloned().collect();
             for id in ids {
-                if self.del_up_conn(&id, true).await {
+                if self.delete_up_conn(&id).await {
                     self.fail_up_conn(&id, "permission denied");
                 }
             }
@@ -1473,7 +1502,7 @@ impl Session {
             self.client.permissions(),
             self.client.data(),
         );
-        for c in g.get_clients(None) {
+        for c in g.clients(None) {
             c.push_client(&g.name, "change", &id, &user, &perms, &data);
         }
         Ok(())
@@ -1483,7 +1512,7 @@ impl Session {
 /// An operator changed `c`'s permissions; only browsers have changeable permissions.
 fn change_permissions(c: &dyn Client, kind: &str) {
     // The target applies the change in its own session, like Go's changePermissionsAction.
-    if let Some(web) = (c as &dyn std::any::Any).downcast_ref::<WebClient>() {
+    if let Some(web) = (c as &dyn Any).downcast_ref::<WebClient>() {
         web.action(Action::ChangePermissions(kind.into()));
     }
 }
@@ -1496,7 +1525,7 @@ fn dequeue(queued: &AtomicUsize, text: &String) -> bool {
         .is_ok()
 }
 
-/// A message's text as it waits: serde_json leaves the text room to grow, and its place in the
+/// A message's text as it waits: `serde_json` leaves the text room to grow, and its place in the
 /// queue and the allocation take some 64 bytes more.
 fn queued_size(text: &String) -> usize {
     text.capacity() + 64
@@ -1539,9 +1568,9 @@ fn parse_requested(v: Option<&Value>) -> Option<HashMap<String, Vec<String>>> {
 
 /// Picks the tracks a subscriber asked for: "audio", "video" (best layer) or "video-low"
 /// (lowest layer).
-/// The tracks a subscriber asked for, and whether "video-low" must be served by limiting
-/// an SVC stream to its lowest spatial layer (no simulcast layer to pick).
-fn requested_tracks(req: &[String], tracks: &[Arc<UpTrack>]) -> (Vec<Arc<UpTrack>>, bool) {
+/// The tracks a subscriber asked for, and the spatial layers of an SVC stream: "video-low" with
+/// no simulcast layer to pick is served by its lowest.
+fn requested_tracks(req: &[String], tracks: &[Arc<UpTrack>]) -> (Vec<Arc<UpTrack>>, SpatialLayers) {
     let want = |s: &str| req.iter().any(|r| r == s);
     let mut out = vec![];
     if want("audio")
@@ -1550,23 +1579,33 @@ fn requested_tracks(req: &[String], tracks: &[Arc<UpTrack>]) -> (Vec<Arc<UpTrack
         out.push(t.clone());
     }
     let mut videos = tracks.iter().filter(|t| t.kind == RtpCodecKind::Video);
-    let mut limit_sid = false;
+    let mut layers = SpatialLayers::All;
     if want("video") {
         out.extend(videos.clone().next().cloned());
     } else if want("video-low") {
-        limit_sid = videos.clone().count() < 2;
+        if videos.clone().count() < 2 {
+            layers = SpatialLayers::Lowest;
+        }
         out.extend(videos.next_back().cloned());
     }
-    (out, limit_sid)
+    (out, layers)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::ops::Range;
+    use std::sync::mpsc as std_mpsc;
+    use std::{fs, iter, thread};
+
+    use tokio::runtime;
     use webrtc::peer_connection::RTCIceCandidateInit;
 
+    use crate::media::Claim;
+
     /// An offer with an audio section for each mid.
-    fn offer(mids: std::ops::Range<usize>) -> String {
+    fn offer(mids: Range<usize>) -> String {
         let fingerprint = (16..48)
             .map(|b| format!("{b:02X}"))
             .collect::<Vec<_>>()
@@ -1628,14 +1667,14 @@ mod tests {
     #[tokio::test]
     async fn streams_and_candidates_have_limits() {
         let _serial = crate::SERIAL.lock().await;
-        crate::init_test_server(true, &std::env::temp_dir());
+        crate::init_test_server(true, &env::temp_dir());
         let (groups, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        std::fs::write(
+        fs::write(
             groups.path().join("limits.json"),
             r#"{"users": {"u": {"password": "pw", "permissions": "present"}}}"#,
         )
         .unwrap();
-        crate::config::init(groups.path(), data.path());
+        config::init(groups.path(), data.path());
         let (out, mut told) = mpsc::unbounded_channel();
         let actions = mpsc::unbounded_channel().0;
         let addr = SocketAddr::from(([127, 0, 0, 1], 9));
@@ -1648,7 +1687,7 @@ mod tests {
             out,
             queued: Arc::default(),
         });
-        let creds = Creds {
+        let creds = ClientCredentials {
             username: Some("u".into()),
             password: "pw".into(),
             ..Default::default()
@@ -1669,15 +1708,15 @@ mod tests {
             too_many
         );
         assert!(!s.up.contains_key("big"));
-        assert!(
-            crate::media::Claim::new("big").is_some(),
-            "the id was never taken"
-        );
+        assert!(Claim::new("big").is_some(), "the id was never taken");
         assert_eq!(
             send_offer(&mut s, &mut told, "big", offer(0..16)).await,
             ["answer"]
         );
-        assert_eq!(s.up["big"].pc.get_transceivers().await.len(), 16);
+        assert_eq!(
+            s.up["big"].peer_connection.get_transceivers().await.len(),
+            16
+        );
         // A renegotiation can't add a seventeenth, nor trade them for new ones; the same ones are fine.
         assert_eq!(
             send_offer(&mut s, &mut told, "big", offer(0..17)).await,
@@ -1687,7 +1726,10 @@ mod tests {
             send_offer(&mut s, &mut told, "big", offer(16..18)).await,
             too_many
         );
-        assert_eq!(s.up["big"].pc.get_transceivers().await.len(), 16);
+        assert_eq!(
+            s.up["big"].peer_connection.get_transceivers().await.len(),
+            16
+        );
         assert_eq!(
             send_offer(&mut s, &mut told, "big", offer(0..16)).await,
             ["answer"]
@@ -1701,10 +1743,13 @@ mod tests {
             send_offer(&mut s, &mut told, "cam", offer(0..2)).await,
             ["answer"]
         );
-        assert_eq!(s.up["cam"].pc.get_transceivers().await.len(), 2);
+        assert_eq!(
+            s.up["cam"].peer_connection.get_transceivers().await.len(),
+            2
+        );
         // An offer no bigger than a browser's, first or again, and no candidate in it longer.
         let too_long = ["abort", "session description too long"];
-        let padded = |sdp: String| sdp + &"a=x\r\n".repeat(1024);
+        let padded = |sdp: String| format!("{sdp}{}", "a=x\r\n".repeat(1024));
         assert_eq!(
             send_offer(&mut s, &mut told, "pad", padded(offer(0..2))).await,
             too_long
@@ -1719,7 +1764,13 @@ mod tests {
             "f".repeat(1024)
         );
         assert_eq!(
-            send_offer(&mut s, &mut told, "cam", offer(0..2) + &candidate_line).await,
+            send_offer(
+                &mut s,
+                &mut told,
+                "cam",
+                format!("{}{candidate_line}", offer(0..2))
+            )
+            .await,
             too_long
         );
         // Audio and video only, first or again: webrtc would answer a data channel too, and
@@ -1740,7 +1791,10 @@ mod tests {
             send_offer(&mut s, &mut told, "cam", data_channel(offer(0..3))).await,
             only_av
         );
-        assert_eq!(s.up["cam"].pc.get_transceivers().await.len(), 2);
+        assert_eq!(
+            s.up["cam"].peer_connection.get_transceivers().await.len(),
+            2
+        );
         // Ids and labels no longer than names.
         let too_long_name = ["abort", "stream id or label too long"];
         assert_eq!(
@@ -1768,9 +1822,13 @@ mod tests {
         );
 
         // A subscriber's candidates: as many and as long as a browser's, until its answer.
-        let mut down = DownConn::new(&s.client.pc_config(), s.up["cam"].clone(), s.client.sink())
-            .await
-            .unwrap();
+        let mut down = DownConn::try_new(
+            &s.client.peer_connection_config(),
+            s.up["cam"].clone(),
+            s.client.sink(),
+        )
+        .await
+        .unwrap();
         let candidate = |c: String| RTCIceCandidateInit {
             candidate: c,
             ..Default::default()
@@ -1807,14 +1865,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn what_a_client_keeps_has_limits() {
         let _serial = crate::SERIAL.lock().await;
-        crate::init_test_server(true, &std::env::temp_dir());
+        crate::init_test_server(true, &env::temp_dir());
         let (groups, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        std::fs::write(
+        fs::write(
             groups.path().join("keeps.json"),
             r#"{"users": {"u": {"password": "pw", "permissions": "present"}}}"#,
         )
         .unwrap();
-        crate::config::init(groups.path(), data.path());
+        config::init(groups.path(), data.path());
         let (out, mut told) = mpsc::unbounded_channel();
         let actions = mpsc::unbounded_channel().0;
         let addr = SocketAddr::from(([127, 0, 0, 1], 9));
@@ -1834,7 +1892,7 @@ mod tests {
             down: HashMap::new(),
         };
         // Keys k<i>, each some 9 bytes of JSON.
-        let keys = |r: std::ops::Range<usize>, v: Value| {
+        let keys = |r: Range<usize>, v: Value| {
             r.map(|i| (format!("k{i}"), v.clone()))
                 .collect::<Map<_, _>>()
         };
@@ -1920,7 +1978,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn op_during_a_capped_join() {
         let _serial = crate::SERIAL.lock().await;
-        crate::init_test_server(true, &std::env::temp_dir());
+        crate::init_test_server(true, &env::temp_dir());
         let (groups, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         // y's password takes a while to check (a second or so, unoptimised).
         let slow =
@@ -1928,12 +1986,12 @@ mod tests {
         let users = format!(
             r#"{{"x": {{"password": "pw", "permissions": "present"}}, "y": {{"password": {slow}, "permissions": "present"}}}}"#
         );
-        std::fs::write(
+        fs::write(
             groups.path().join("capped.json"),
             format!(r#"{{"max-clients-per-user": 4, "users": {users}}}"#),
         )
         .unwrap();
-        crate::config::init(groups.path(), data.path());
+        config::init(groups.path(), data.path());
         let web = |id: &str| {
             let (out, actions) = (mpsc::unbounded_channel().0, mpsc::unbounded_channel().0);
             let addr = SocketAddr::from(([127, 0, 0, 1], 9));
@@ -1947,7 +2005,7 @@ mod tests {
                 queued: Arc::default(),
             })
         };
-        let creds = |u: &str| Creds {
+        let creds = |u: &str| ClientCredentials {
             username: Some(u.into()),
             password: "pw".into(),
             ..Default::default()
@@ -1955,16 +2013,16 @@ mod tests {
         let x = web("x");
         let g = group::add_client("capped", x.clone(), Some(creds("x"))).unwrap();
         x.state.lock().group = Some(g.clone());
-        let (y, (joined_tx, joined)) = (web("y"), std::sync::mpsc::channel());
+        let (y, (joined_tx, joined)) = (web("y"), std_mpsc::channel());
         let yc = y.clone();
-        std::thread::spawn(move || {
+        thread::spawn(move || {
             joined_tx.send(group::add_client("capped", yc, Some(creds("y"))).is_ok())
         });
-        std::thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(100));
         // Meanwhile x is made an operator: its session applies it.
-        let ((op_tx, opped), xc) = (std::sync::mpsc::channel(), x.clone());
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
+        let ((op_tx, opped), xc) = (std_mpsc::channel(), x.clone());
+        thread::spawn(move || {
+            let rt = runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
@@ -1990,8 +2048,8 @@ mod tests {
             "the change"
         );
         assert!(x.has("op") && g.client_count() == 2);
-        group::del_client(&g, &*y);
-        group::del_client(&g, &*x);
+        group::delete_client(&g, &*y);
+        group::delete_client(&g, &*x);
     }
 
     #[tokio::test]
@@ -2038,7 +2096,7 @@ mod tests {
             client.write(&chat);
         }
         assert_eq!(
-            std::iter::from_fn(|| told.try_recv().ok()).count(),
+            iter::from_fn(|| told.try_recv().ok()).count(),
             MAX_QUEUED / queued_size(&chat.to_json())
         );
         let Ok(gone) = todo.try_recv() else {
@@ -2055,4 +2113,9 @@ mod tests {
 
 #[cfg(test)]
 #[path = "../../../tests/galene/unbounded/unbounded_test.rs"]
+#[expect(
+    clippy::absolute_paths,
+    clippy::doc_markdown,
+    reason = "Galène's test, kept as ported"
+)]
 mod galene_unbounded_test;

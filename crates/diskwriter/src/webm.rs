@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 
 use crate::codecs::Codec;
+use crate::stream_recorder;
 
 const EBML: &[u8] = &[0x1A, 0x45, 0xDF, 0xA3];
 const EBML_VERSION: &[u8] = &[0x42, 0x86];
@@ -46,7 +47,7 @@ const UNKNOWN_SIZE: &[u8] = &[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
 
 /// Blocks held back to interleave the tracks; must be larger than the
 /// sample builder's window.
-const MAX_DELAYED: usize = crate::VIDEO_MAX_LATE as usize + 16;
+const MAX_DELAYED: usize = stream_recorder::VIDEO_MAX_LATE as usize + 16;
 
 /// The minimal EBML encoding of an element size.
 fn size_vint(n: usize) -> Vec<u8> {
@@ -131,7 +132,7 @@ struct Block {
     data: Vec<u8>,
 }
 
-/// Writes SimpleBlocks for several tracks into one file, in timestamp order.
+/// Writes `SimpleBlock`s for several tracks into one file, in timestamp order.
 pub(crate) struct Muxer {
     out: BufWriter<File>,
     duration_pos: u64,
@@ -146,7 +147,7 @@ pub(crate) struct Muxer {
 
 impl Muxer {
     /// Writes the headers to `file`, which must be empty.
-    pub(crate) fn new(file: File, doc_type: &str, tracks: &[TrackEntry]) -> io::Result<Muxer> {
+    pub(crate) fn try_new(file: File, doc_type: &str, tracks: &[TrackEntry]) -> io::Result<Muxer> {
         let mut head = elem(
             EBML,
             &[
@@ -193,6 +194,10 @@ impl Muxer {
     }
 
     /// Queues a frame of track `track` (0-based) at time `ts` in milliseconds.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "keyframe is the frame's keyframe flag, a value"
+    )]
     pub(crate) fn write(
         &mut self,
         track: usize,

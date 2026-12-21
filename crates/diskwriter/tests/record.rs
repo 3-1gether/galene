@@ -2,9 +2,10 @@
 
 #![allow(clippy::unwrap_used, reason = "test helpers")]
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
+use std::{fs, thread};
 
 use bytes::Bytes;
 use galene_diskwriter::{Action, Kind, Recorder, StreamRecorder, TrackSpec};
@@ -31,6 +32,10 @@ fn spec(mime: &str, clock_rate: u32, channels: u16) -> TrackSpec {
     }
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "marker is the packet's RTP marker bit, a value"
+)]
 fn packet(seq: u16, ts: u32, marker: bool, payload: Vec<u8>) -> Packet {
     let header = Header {
         version: 2,
@@ -88,7 +93,7 @@ struct Parsed {
     height: u64,
     opus_head: bool,
     duration: Option<f64>,
-    /// (track number, time in ms, keyframe)
+    /// (track number, time in ms, keyframe).
     blocks: Vec<(u8, i64, bool)>,
 }
 
@@ -98,25 +103,29 @@ fn parse(buf: &[u8]) -> Parsed {
     const MASTERS: [u64; 8] = [
         0x1A45DFA3, 0x18538067, 0x1549A966, 0x1654AE6B, 0xAE, 0xE0, 0xE1, 0x1F43B675,
     ];
-    fn vint(buf: &[u8], pos: usize, marker: bool) -> (u64, usize) {
+    /// A big-endian number from its first byte and the rest.
+    fn be(first: u8, rest: &[u8]) -> u64 {
+        rest.iter()
+            .fold(u64::from(first), |v, &b| v << 8 | u64::from(b))
+    }
+    /// The element ID at `pos`, its length marker kept, and its length.
+    fn id(buf: &[u8], pos: usize) -> (u64, usize) {
         let len = buf[pos].leading_zeros() as usize + 1;
-        let first = if marker {
-            buf[pos]
-        } else {
-            buf[pos] & (0xFFu16 >> len) as u8
-        };
-        let v = buf[pos + 1..pos + len]
-            .iter()
-            .fold(u64::from(first), |v, &b| v << 8 | u64::from(b));
-        (v, len)
+        (be(buf[pos], &buf[pos + 1..pos + len]), len)
+    }
+    /// The element size at `pos`, its length marker dropped, and its length.
+    fn size(buf: &[u8], pos: usize) -> (u64, usize) {
+        let len = buf[pos].leading_zeros() as usize + 1;
+        let first = buf[pos] & (0xFFu16 >> len) as u8;
+        (be(first, &buf[pos + 1..pos + len]), len)
     }
     let uint = |d: &[u8]| d.iter().fold(0u64, |v, &b| v << 8 | u64::from(b));
     let mut p = Parsed::default();
     let (mut pos, mut cluster) = (0, 0);
     while pos < buf.len() {
-        let (id, n) = vint(buf, pos, true);
+        let (id, n) = id(buf, pos);
         pos += n;
-        let (size, n) = vint(buf, pos, false);
+        let (size, n) = size(buf, pos);
         pos += n;
         if MASTERS.contains(&id) {
             continue;
@@ -204,7 +213,7 @@ fn vp8_opus_with_loss_and_reorder() {
         .open(
             "test/sub",
             "jch/x",
-            vec![spec("video/VP8", 90000, 0), spec("audio/opus", 48000, 2)],
+            &[spec("video/VP8", 90000, 0), spec("audio/opus", 48000, 2)],
         )
         .unwrap();
     assert!(s.warnings().is_empty());
@@ -325,7 +334,7 @@ fn audio_only() {
         .open(
             "g",
             "",
-            vec![spec("audio/opus", 48000, 2), spec("video/AV1", 90000, 0)],
+            &[spec("audio/opus", 48000, 2), spec("video/AV1", 90000, 0)],
         )
         .unwrap();
     assert_eq!(s.warnings(), ["Unknown codec, video/AV1, not recording"]);
@@ -356,7 +365,7 @@ fn audio_only() {
 fn waits_for_keyframe() {
     let dir = root("keyframe");
     let mut s = Recorder::new(dir.clone())
-        .open("g", "u", vec![spec("video/vp8", 90000, 0)])
+        .open("g", "u", &[spec("video/vp8", 90000, 0)])
         .unwrap();
     let mut packets = vp8_frame(0, 0, None);
     packets.extend(vp8_frame(3, 3000, None));
@@ -375,7 +384,7 @@ fn waits_for_keyframe() {
         assert_eq!(s.write_rtp(0, &p).unwrap(), Action::None, "packet {k}");
     }
     // a jump of 300 packets asks for a keyframe again, once the rate limit allows
-    std::thread::sleep(std::time::Duration::from_millis(510));
+    thread::sleep(Duration::from_millis(510));
     let jump = vp8_frame(900, 30000, None);
     let actions: Vec<_> = jump.iter().map(|p| s.write_rtp(0, p).unwrap()).collect();
     assert_eq!(actions[0], Action::RequestKeyframe);
@@ -400,7 +409,7 @@ fn waits_for_keyframe() {
 fn geometry_change() {
     let dir = root("geometry");
     let mut s = Recorder::new(dir.clone())
-        .open("g", "u", vec![spec("video/vp8", 90000, 0)])
+        .open("g", "u", &[spec("video/vp8", 90000, 0)])
         .unwrap();
     for k in 0..20u16 {
         let dims = match k {
@@ -435,7 +444,7 @@ fn sender_report_sync() {
         .open(
             "g",
             "u",
-            vec![spec("audio/opus", 48000, 2), spec("video/vp8", 90000, 0)],
+            &[spec("audio/opus", 48000, 2), spec("video/vp8", 90000, 0)],
         )
         .unwrap();
     let ntp = 3_900_000_000u64 << 32;
@@ -462,7 +471,7 @@ fn sender_report_sync() {
 fn h264_is_matroska() {
     let dir = root("h264");
     let mut s = Recorder::new(dir.clone())
-        .open("g", "u", vec![spec("video/H264", 90000, 0)])
+        .open("g", "u", &[spec("video/H264", 90000, 0)])
         .unwrap();
     let mut seq = 0;
     for k in 0..10u32 {
@@ -498,16 +507,13 @@ fn bad_input() {
     let rec = Recorder::new(root("bad"));
     for group in ["", "..", "a/../b", "/abs", "./a"] {
         assert!(
-            rec.open(group, "u", vec![spec("audio/opus", 48000, 2)])
+            rec.open(group, "u", &[spec("audio/opus", 48000, 2)])
                 .is_err(),
             "{group:?}"
         );
     }
-    assert!(
-        rec.open("g", "u", vec![spec("video/AV1", 90000, 0)])
-            .is_err()
-    );
-    assert!(rec.open("g", "u", vec![spec("audio/opus", 0, 2)]).is_err());
+    assert!(rec.open("g", "u", &[spec("video/AV1", 90000, 0)]).is_err());
+    assert!(rec.open("g", "u", &[spec("audio/opus", 0, 2)]).is_err());
 }
 
 /// Random packets must not panic, whatever the codec.
@@ -526,7 +532,7 @@ fn garbage() {
             .open(
                 &format!("g{n}"),
                 "u",
-                vec![spec(mime, 90000, 0), spec("audio/opus", 48000, 2)],
+                &[spec(mime, 90000, 0), spec("audio/opus", 48000, 2)],
             )
             .unwrap();
         let (mut seq, mut ts) = (0u16, 0u32);

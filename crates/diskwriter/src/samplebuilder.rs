@@ -155,6 +155,7 @@ impl SampleBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::iter;
 
     /// Three-packet VP8 frames starting at `seq`: the first packet starts
     /// the frame, the last has the marker.
@@ -171,10 +172,14 @@ mod tests {
         })
     }
 
-    fn drain(b: &mut SampleBuilder, force: bool) -> Vec<u32> {
-        std::iter::from_fn(|| if force { b.force_pop() } else { b.pop() })
-            .map(|s| s.1)
-            .collect()
+    /// The timestamps of the complete samples.
+    fn drain(b: &mut SampleBuilder) -> Vec<u32> {
+        iter::from_fn(|| b.pop()).map(|s| s.1).collect()
+    }
+
+    /// The timestamps of all the samples, past gaps too.
+    fn force_drain(b: &mut SampleBuilder) -> Vec<u32> {
+        iter::from_fn(|| b.force_pop()).map(|s| s.1).collect()
     }
 
     #[test]
@@ -187,7 +192,7 @@ mod tests {
                 (u32::MAX - 3000).wrapping_add(3000 * u32::from(i)),
             ) {
                 b.push(p);
-                out.extend(drain(&mut b, false));
+                out.extend(drain(&mut b));
             }
         }
         let want: Vec<u32> = (0..10)
@@ -215,7 +220,7 @@ mod tests {
         assert_eq!(b.pop(), None);
         b.push(f);
         b.push(e);
-        assert_eq!(drain(&mut b, false), [200]);
+        assert_eq!(drain(&mut b), [200]);
     }
 
     #[test]
@@ -227,8 +232,8 @@ mod tests {
         for p in frame(3, 200) {
             b.push(p);
         }
-        assert_eq!(drain(&mut b, false), Vec::<u32>::new());
-        assert_eq!(drain(&mut b, true), [200]);
+        assert_eq!(drain(&mut b), Vec::<u32>::new());
+        assert_eq!(force_drain(&mut b), [200]);
     }
 
     #[test]
@@ -241,7 +246,7 @@ mod tests {
         for i in 1..6u16 {
             for p in frame(3 * i, u32::from(i)) {
                 b.push(p);
-                out.extend(drain(&mut b, false));
+                out.extend(drain(&mut b));
             }
         }
         assert_eq!(out, [1, 2, 3, 4, 5]);
@@ -259,11 +264,11 @@ mod tests {
         b.push(opus(5));
         b.push(opus(7)); // 6 is missing: 7 waits
         b.push(opus(5000)); // far forward: keep 5 and 7, restart
-        assert_eq!(drain(&mut b, false), [5, 7, 5000]);
+        assert_eq!(drain(&mut b), [5, 7, 5000]);
         b.push(opus(4000)); // far backward: restart
         b.push(opus(3990)); // late
-        assert_eq!(drain(&mut b, false), [4000]);
+        assert_eq!(drain(&mut b), [4000]);
         b.push(opus(4001));
-        assert_eq!(drain(&mut b, false), [4001]);
+        assert_eq!(drain(&mut b), [4001]);
     }
 }

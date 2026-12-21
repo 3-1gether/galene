@@ -2,9 +2,10 @@
 
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize, Serializer};
+use serde_json::Value;
 use sha2::Sha256;
 
-use crate::{Error, is_zero};
+use crate::{Error, json};
 
 /// A password as stored in group descriptions and `config.json`.
 ///
@@ -14,6 +15,10 @@ use crate::{Error, is_zero};
 /// The fields mirror Go's struct so that any JSON round-trips exactly.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", default)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "Galène's password format; other crates build it with struct update syntax"
+)]
 pub struct Password {
     /// The password type (`"plain"`, `"pbkdf2"`, `"bcrypt"`, `"wildcard"`);
     /// empty means "no password", which never matches.  JSON `type`.
@@ -29,7 +34,7 @@ pub struct Password {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub salt: String,
     /// The number of pbkdf2 iterations.
-    #[serde(skip_serializing_if = "is_zero")]
+    #[serde(skip_serializing_if = "json::is_zero")]
     pub iterations: i64,
 }
 
@@ -49,16 +54,19 @@ impl Serialize for Password {
 
 impl<'de> Deserialize<'de> for Password {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        match serde_json::Value::deserialize(d)? {
-            serde_json::Value::String(k) => Ok(Password::plain(k)),
+        match Value::deserialize(d)? {
+            Value::String(k) => Ok(Password::plain(k)),
             // Go unmarshals null into an empty string, hence a plain "".
-            serde_json::Value::Null => Ok(Password::plain("")),
-            v => Password::deserialize(v).map_err(de::Error::custom),
+            Value::Null => Ok(Password::plain("")),
+            v @ (Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_)) => {
+                Password::deserialize(v).map_err(de::Error::custom)
+            }
         }
     }
 }
 
 /// Compares `a` and `b` in time proportional to the length of `a`.
+#[must_use]
 pub fn constant_time_compare(a: &str, b: &str) -> bool {
     ct_eq(a.as_bytes(), b.as_bytes())
 }
@@ -73,6 +81,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 impl Password {
     /// A cleartext password.
+    #[must_use]
     pub fn plain(key: impl Into<String>) -> Self {
         Password {
             kind: "plain".into(),
@@ -82,6 +91,7 @@ impl Password {
     }
 
     /// A password that matches anything.
+    #[must_use]
     pub fn wildcard() -> Self {
         Password {
             kind: "wildcard".into(),
@@ -92,6 +102,7 @@ impl Password {
     /// Hashes `password` with PBKDF2-HMAC-SHA256 and a random salt, like
     /// `galenectl hash-password -type pbkdf2` (defaults: 4096 iterations,
     /// 32-byte key, 8-byte salt).
+    #[must_use]
     pub fn pbkdf2(password: &str, iterations: u32, key_len: usize, salt_len: usize) -> Self {
         let mut salt = vec![0u8; salt_len];
         rand::fill(&mut salt[..]);
@@ -107,7 +118,13 @@ impl Password {
     }
 
     /// Hashes `password` with bcrypt (`$2a$` format, like Go).  The admin
-    /// API's `POST .../.password` uses cost 8.
+    /// API's `POST .../.password` uses cost 8; a cost below 4 means 10, as
+    /// in Go.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Other`] if bcrypt refuses: a password longer than 72 bytes
+    /// (it isn't truncated) or a cost above 31.
     pub fn bcrypt(password: &str, cost: u32) -> Result<Self, Error> {
         // Go silently replaces too small costs by the default cost.
         let cost = if cost < 4 { 10 } else { cost };
@@ -121,8 +138,33 @@ impl Password {
         })
     }
 
-    /// Checks whether `pw` matches this password.  An empty type never
-    /// matches; malformed or unknown passwords return an error.
+    /// Checks whether `pw` matches this password, in constant time for
+    /// cleartext ones.  An empty type never matches, a wildcard always does.
+    ///
+    /// This only compares: it neither waits nor counts failures. A server
+    /// checking passwords from the network goes through
+    /// [`throttle::matches()`](crate::throttle::matches()) instead.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Other`] for a malformed or unknown password: no key, a key or
+    /// salt that isn't hex, a hash other than `"sha-256"`, a bcrypt hash bcrypt
+    /// can't read, or an unknown type.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use galene_config::Password;
+    ///
+    /// let stored: Password = serde_json::from_str(r#""secret""#)?;
+    /// assert!(stored.matches("secret")?);
+    /// assert!(!stored.matches("guess")?);
+    ///
+    /// let hashed = Password::pbkdf2("secret", 4096, 32, 8);
+    /// assert!(hashed.matches("secret")?);
+    /// assert!(!Password::default().matches("")?, "no password never matches");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn matches(&self, pw: &str) -> Result<bool, Error> {
         let key = || {
             self.key

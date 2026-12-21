@@ -1,7 +1,10 @@
 //! The parts of Galène's `codecs` package the disk writer needs.
 
 use bytes::Bytes;
-use rtc_rtp::codec::{h264::H264Packet, opus::OpusPacket, vp8::Vp8Packet, vp9::Vp9Packet};
+use rtc_rtp::codec::h264::H264Packet;
+use rtc_rtp::codec::opus::OpusPacket;
+use rtc_rtp::codec::vp8::Vp8Packet;
+use rtc_rtp::codec::vp9::Vp9Packet;
 use rtc_rtp::packetizer::Depacketizer;
 
 /// A codec the disk writer can record.
@@ -28,7 +31,7 @@ impl Codec {
         self != Codec::Opus
     }
 
-    /// The Matroska CodecID.
+    /// The Matroska `CodecID`.
     pub(crate) fn codec_id(self) -> &'static str {
         match self {
             Codec::Opus => "A_OPUS",
@@ -50,15 +53,19 @@ impl Codec {
     }
 
     /// Whether a packet is the last one of a frame.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "marker is the packet's RTP marker bit, a value"
+    )]
     pub(crate) fn is_frame_end(self, marker: bool) -> bool {
         self == Codec::Opus || marker
     }
 
     /// Reassembles a frame from the payloads of its packets.  Returns None
     /// if any payload is malformed or the frame is empty.
-    pub(crate) fn depacketize<'a>(
+    pub(crate) fn depacketize<'payload>(
         self,
-        payloads: impl Iterator<Item = &'a Bytes>,
+        payloads: impl Iterator<Item = &'payload Bytes>,
     ) -> Option<Vec<u8>> {
         let mut d: Box<dyn Depacketizer> = match self {
             Codec::Opus => Box::new(OpusPacket),
@@ -167,7 +174,7 @@ pub(crate) fn keyframe_dimensions(codec: Codec, payload: &Bytes) -> (u32, u32) {
                     (w.max(u32::from(pw)), h.max(u32::from(ph)))
                 })
         }
-        _ => (0, 0),
+        Codec::Opus | Codec::H264 => (0, 0),
     }
 }
 

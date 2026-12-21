@@ -2,23 +2,23 @@
 //! galenectl/flag.go) that galenectl uses, with the same syntax,
 //! error messages, usage output and exit codes.
 
-use std::process::exit;
+use std::process;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
-    /// flag.StringVar
+    /// A string, as with Go's `flag.StringVar`.
     Str,
-    /// flag.BoolVar
+    /// A bool, as with Go's `flag.BoolVar`.
     Bool,
-    /// flag.IntVar
+    /// An int, as with Go's `flag.IntVar`.
     Int,
-    /// flag.DurationVar
+    /// A duration, as with Go's `flag.DurationVar`.
     Duration,
-    /// stringOption
+    /// An optional string (galenectl's `stringOption`).
     OptStr,
-    /// boolOption
+    /// An optional bool (galenectl's `boolOption`).
     OptBool,
-    /// durationOption
+    /// An optional duration (galenectl's `durationOption`).
     OptDuration,
 }
 
@@ -32,9 +32,9 @@ struct Flag {
 
 pub struct FlagSet {
     flags: Vec<Flag>,
-    /// usage text printed before the flag defaults
+    /// Usage text printed before the flag defaults.
     prefix: String,
-    /// usage text printed after the flag defaults
+    /// Usage text printed after the flag defaults.
     pub suffix: String,
 }
 
@@ -126,7 +126,7 @@ impl FlagSet {
                     Kind::Int => parse_int(&v).err().map(str::to_string),
                     Kind::Duration => parse_duration(&v).err().map(|_| "parse error".into()),
                     Kind::OptDuration => parse_duration(&v).err(),
-                    _ => None,
+                    Kind::Str | Kind::Bool | Kind::OptStr | Kind::OptBool => None,
                 };
                 if let Some(err) = err {
                     return Err(ParseError::Bad(format!(
@@ -157,14 +157,14 @@ impl FlagSet {
 
     pub fn exit_usage(&self, code: i32) -> ! {
         eprint!("{}", self.usage());
-        exit(code)
+        process::exit(code)
     }
 
     pub fn usage(&self) -> String {
         format!("{}{}{}", self.prefix, self.defaults(), self.suffix)
     }
 
-    /// FlagSet.PrintDefaults
+    /// Go's `FlagSet.PrintDefaults`.
     fn defaults(&self) -> String {
         let mut flags: Vec<&Flag> = self.flags.iter().collect();
         flags.sort_by_key(|f| f.name);
@@ -185,7 +185,7 @@ impl FlagSet {
                 Kind::Int => "0",
                 Kind::Duration => "0s",
                 // option types never print their default
-                _ => &f.def,
+                Kind::OptStr | Kind::OptBool | Kind::OptDuration => &f.def,
             };
             if f.def != zero {
                 if f.kind == Kind::Str {
@@ -224,13 +224,13 @@ impl FlagSet {
         parse_int(&self.str(name)).unwrap_or(0)
     }
 
-    /// in nanoseconds
+    /// The duration flag `name`, in nanoseconds.
     pub fn duration(&self, name: &str) -> i64 {
         parse_duration(&self.str(name)).unwrap_or(0)
     }
 }
 
-/// flag.UnquoteUsage
+/// Go's `flag.UnquoteUsage`.
 fn unquote_usage(f: &Flag) -> (String, String) {
     let u = f.usage;
     if let Some(i) = u.find('`')
@@ -258,7 +258,7 @@ pub fn quote(s: &str) -> String {
     format!("{s:?}")
 }
 
-/// strconv.ParseBool
+/// Go's `strconv.ParseBool`.
 pub fn parse_bool(s: &str) -> Option<bool> {
     match s {
         "1" | "t" | "T" | "TRUE" | "true" | "True" => Some(true),
@@ -293,7 +293,10 @@ pub fn parse_int(s0: &str) -> Result<i64, &'static str> {
         _ => (10, s),
     };
     let mut n: u64 = 0;
-    for c in digits.chars().filter(|&c| c != '_') {
+    for c in digits.chars() {
+        if c == '_' {
+            continue;
+        }
         let d = c.to_digit(base).ok_or(SYNTAX)?;
         n = n
             .checked_mul(base.into())
@@ -465,7 +468,7 @@ mod tests {
     }
 
     fn args(a: &[&str]) -> Vec<String> {
-        a.iter().map(|s| s.to_string()).collect()
+        a.iter().map(ToString::to_string).collect()
     }
 
     #[test]

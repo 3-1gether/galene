@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "galene"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes 0.9.4",
  "async-trait",
@@ -1008,7 +1008,7 @@ dependencies = [
 
 [[package]]
 name = "galene-config"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "bcrypt",
@@ -1031,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "galene-diskwriter"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "galene-rtputil",
@@ -1041,7 +1041,7 @@ dependencies = [
 
 [[package]]
 name = "galene-ice"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1059,14 +1059,14 @@ dependencies = [
 
 [[package]]
 name = "galene-rtputil"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "parking_lot",
 ]
 
 [[package]]
 name = "galenectl"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "bcrypt",

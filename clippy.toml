@@ -1,8 +1,19 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
-max-fn-params-bools = 1
+# Google Rust style guide, "Prefer enum over bool in APIs": no bool parameter at all.
+max-fn-params-bools = 0
+# "Type names should be imported and used unqualified", "Qualify calls to top-level functions
+# with a module name": at most `module::item`.
+absolute-paths-max-segments = 2
+# A breaking release may fix lints on public items too (wrong_self_convention, ...).
+avoid-breaking-exported-api = false
+# doc_markdown: words that need no backticks.
+doc-valid-idents = ["ETag", "ETags", "WebM", ".."]
 disallowed-types = [
     { path = "std::sync::Mutex", reason = "parking_lot's: no poisoning" },
     { path = "std::sync::RwLock", reason = "parking_lot's: no poisoning" },
     { path = "std::sync::Condvar", reason = "parking_lot's: no poisoning" },
+]
+disallowed-methods = [
+    { path = "std::panic::catch_unwind", reason = "Google Rust style guide: don't call panic::catch_unwind" },
 ]

@@ -1,21 +1,23 @@
 //! Port of Galène's `token/jwt.go`, including the parts of golang-jwt v5
 //! that it relies on (parsing, signature verification, claim validation).
 
-use base64::Engine;
+use std::{iter, str};
+
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
-use hmac::{Hmac, KeyInit, Mac};
-use p256::ecdsa::signature::Verifier;
+use base64::{Engine, alphabet};
+use hmac::Hmac;
+use p256::ecdsa::{Signature, VerifyingKey};
 use rsa::{BoxedUint, Pkcs1v15Sign, PublicKey as RsaPublicKey};
 use serde_json::Value;
-use sha2::{Digest, Sha256, Sha384, Sha512};
+use sha2::{Sha256, Sha384, Sha512};
 use time::OffsetDateTime;
 
-use crate::{Error, JsonObject};
+use crate::{Error, Grant, JsonObject};
 
 /// Go's `base64.RawURLEncoding`: no padding, lenient trailing bits.
 const RAW_URL: GeneralPurpose = GeneralPurpose::new(
-    &base64::alphabet::URL_SAFE,
+    &alphabet::URL_SAFE,
     GeneralPurposeConfig::new()
         .with_encode_padding(false)
         .with_decode_allow_trailing_bits(true)
@@ -42,7 +44,7 @@ fn decode_b64(s: &str) -> Result<Vec<u8>, base64::DecodeError> {
 #[derive(Debug)]
 pub(crate) enum Key {
     Hmac(Vec<u8>),
-    Ec(p256::ecdsa::VerifyingKey),
+    Ec(VerifyingKey),
     Rsa { n: Vec<u8>, e: u64 },
 }
 
@@ -90,10 +92,10 @@ pub(crate) fn parse_key(key: &JsonObject) -> Result<Key, Error> {
                 if c.len() > 32 {
                     return Err(not_on_curve());
                 }
-                point.extend(std::iter::repeat_n(0, 32 - c.len()));
+                point.extend(iter::repeat_n(0, 32 - c.len()));
                 point.extend_from_slice(c);
             }
-            p256::ecdsa::VerifyingKey::from_sec1_bytes(&point)
+            VerifyingKey::from_sec1_bytes(&point)
                 .map(Key::Ec)
                 .map_err(|_| not_on_curve())
         }
@@ -126,6 +128,10 @@ pub(crate) fn parse_keys(keys: &[JsonObject], alg: &str, kid: &str) -> Result<Ve
 }
 
 fn verify(alg: &str, key: &Key, msg: &[u8], sig: &[u8]) -> bool {
+    use hmac::{KeyInit, Mac};
+    use p256::ecdsa::signature::Verifier;
+    use sha2::Digest;
+
     match (alg, key) {
         ("HS256", Key::Hmac(k)) => Hmac::<Sha256>::new_from_slice(k)
             .is_ok_and(|m| m.chain_update(msg).verify_slice(sig).is_ok()),
@@ -134,8 +140,7 @@ fn verify(alg: &str, key: &Key, msg: &[u8], sig: &[u8]) -> bool {
         ("HS512", Key::Hmac(k)) => Hmac::<Sha512>::new_from_slice(k)
             .is_ok_and(|m| m.chain_update(msg).verify_slice(sig).is_ok()),
         ("ES256", Key::Ec(k)) => {
-            sig.len() == 64
-                && p256::ecdsa::Signature::from_slice(sig).is_ok_and(|s| k.verify(msg, &s).is_ok())
+            sig.len() == 64 && Signature::from_slice(sig).is_ok_and(|s| k.verify(msg, &s).is_ok())
         }
         ("RS256", Key::Rsa { n, e }) => {
             // Go (since 1.24) rejects RSA keys smaller than 1024 bits.
@@ -155,11 +160,11 @@ fn decode_object(seg: &str) -> Option<JsonObject> {
     match serde_json::from_slice(&decode_b64(seg).ok()?).ok()? {
         Value::Object(o) => Some(o),
         Value::Null => Some(JsonObject::new()),
-        _ => None,
+        Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => None,
     }
 }
 
-/// A golang-jwt NumericDate claim, in whole seconds.
+/// A golang-jwt `NumericDate` claim, in whole seconds.
 fn numeric_date(claims: &JsonObject, key: &str) -> Result<Option<i128>, Error> {
     match claims.get(key) {
         None => Ok(None),
@@ -231,7 +236,8 @@ pub(crate) fn parse(token: &str, keys: &[JsonObject]) -> Result<Option<Jwt>, Err
     Ok(Some(Jwt { claims }))
 }
 
-/// A verified JWT.
+/// A JWT whose signature and times [`token::parse()`](crate::token::parse()) has
+/// checked; [`Jwt::grant`] checks what it grants.
 #[derive(Clone, Debug)]
 pub struct Jwt {
     claims: JsonObject,
@@ -287,7 +293,7 @@ fn unescape(s: &str) -> Option<Vec<u8>> {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' {
-            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            let hex = str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
             out.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
         } else {
@@ -298,6 +304,11 @@ fn unescape(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Whether `path` is that of `group`'s page, or with `include_subgroups` that of an ancestor.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "Galène's matchGroup, which its test calls"
+)]
 fn match_group(path: &[u8], group: &str, include_subgroups: bool) -> bool {
     let want = format!("/group/{group}/");
     if !include_subgroups {
@@ -309,8 +320,14 @@ fn match_group(path: &[u8], group: &str, include_subgroups: bool) -> bool {
 impl Jwt {
     /// Checks the audience (`aud` must contain a URL `.../group/<group>/` on
     /// `host`, or on an ancestor group with `include-subgroups`) and returns
-    /// the subject and permissions.
-    pub fn check(&self, host: &str, group: &str) -> Result<(String, Vec<String>), Error> {
+    /// what it grants: the subject and permissions.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Other`] if `sub` isn't a string, `aud` isn't a string or a
+    /// list of strings, no audience is the page of `group` on `host` (empty:
+    /// any host), or `permissions` isn't a list of strings.
+    pub fn grant(&self, host: &str, group: &str) -> Result<Grant, Error> {
         let sub = match self.claims.get("sub") {
             None => String::new(),
             Some(Value::String(s)) => s.clone(),
@@ -328,10 +345,11 @@ impl Jwt {
         let include_subgroups = self
             .claims
             .get("include-subgroups")
-            .and_then(Value::as_bool);
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let ok = aud.iter().filter_map(|u| parse_url(u)).any(|(h, path)| {
             (host.is_empty() || h.to_lowercase() == host.to_lowercase())
-                && match_group(&path, group, include_subgroups.unwrap_or(false))
+                && match_group(&path, group, include_subgroups)
         });
         if !ok {
             return Err(Error::other("token for wrong group"));
@@ -341,13 +359,17 @@ impl Jwt {
             Some(p) => serde_json::from_value(p.clone())
                 .map_err(|_| Error::other("invalid 'permissions' field"))?,
         };
-        Ok((sub, perms))
+        Ok(Grant {
+            username: sub,
+            permissions: perms,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use p256::ecdsa::SigningKey;
     use p256::ecdsa::signature::Signer;
 
     fn obj(s: &str) -> JsonObject {
@@ -367,7 +389,7 @@ mod tests {
                 "x":"dElK9qBNyCpRXdvJsn4GdjrFzScSzpkz_I0JhKbYC88",
                 "y":"pBhVb37haKvwEoleoW3qxnT4y5bK35_RTP7_RmFKR6Q"}"#);
         assert!(matches!(parse_key(&k).unwrap(), Key::Ec(_)));
-        let mut bad = k.clone();
+        let mut bad = k;
         bad.insert(
             "y".into(),
             "pBhVb37haKvwEoleoW3qxnT4y5bK35_RTP7_RmFKR6M".into(),
@@ -441,27 +463,39 @@ mod tests {
         let tok = parse(good, &keys).unwrap().unwrap();
         let present = vec!["present".to_string()];
         assert_eq!(
-            tok.check("galene.org:8443", "auth").unwrap(),
-            ("john".into(), present.clone())
+            tok.grant("galene.org:8443", "auth").unwrap(),
+            Grant {
+                username: "john".into(),
+                permissions: present.clone()
+            }
         );
-        assert_eq!(tok.check("GALENE.org:8443", "auth").unwrap().0, "john");
-        assert!(tok.check("", "auth").is_ok());
-        assert!(tok.check("galene.org", "auth").is_err());
-        assert!(tok.check("galene.org:8443", "not-auth").is_err());
-        assert!(tok.check("galene.org:8443", "auth/subgroup").is_err());
+        assert_eq!(
+            tok.grant("GALENE.org:8443", "auth").unwrap().username,
+            "john"
+        );
+        assert!(tok.grant("", "auth").is_ok());
+        assert!(tok.grant("galene.org", "auth").is_err());
+        assert!(tok.grant("galene.org:8443", "not-auth").is_err());
+        assert!(tok.grant("galene.org:8443", "auth/subgroup").is_err());
 
         let empty_sub = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIiLCJhdWQiOiJodHRwczovL2dhbGVuZS5vcmc6ODQ0My9ncm91cC9hdXRoLyIsInBlcm1pc3Npb25zIjpbInByZXNlbnQiXSwiaWF0IjoxNjQ1MzEwMjk0LCJleHAiOjI5MDY3NTAyOTQsImlzcyI6Imh0dHA6Ly9sb2NhbGhvc3Q6MTIzNC8ifQo.xwpHIRzKAIgiHKG1pVQyZlXcolmvRwNvBm6FN2gTwZw";
         let tok = parse(empty_sub, &keys).unwrap().unwrap();
         assert_eq!(
-            tok.check("galene.org:8443", "auth").unwrap(),
-            (String::new(), present.clone())
+            tok.grant("galene.org:8443", "auth").unwrap(),
+            Grant {
+                username: String::new(),
+                permissions: present.clone()
+            }
         );
 
         let no_sub = "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJodHRwczovL2dhbGVuZS5vcmc6ODQ0My9ncm91cC9hdXRoLyIsInBlcm1pc3Npb25zIjpbInByZXNlbnQiXSwiaWF0IjoxNjQ1MzEwMjk0LCJleHAiOjI5MDY3NTAyOTQsImlzcyI6Imh0dHA6Ly9sb2NhbGhvc3Q6MTIzNC8ifQo.7LvoZEKPNVvsRe8SjLxmKa1TgjTA4ZQo2LMPJSXl-ro";
         let tok = parse(no_sub, &keys).unwrap().unwrap();
         assert_eq!(
-            tok.check("galene.org:8443", "auth").unwrap(),
-            (String::new(), present)
+            tok.grant("galene.org:8443", "auth").unwrap(),
+            Grant {
+                username: String::new(),
+                permissions: present
+            }
         );
 
         let bad = "eyJ0eXAiOiJKV1QiLCJhbGciOiJub25lIn0.eyJzdWIiOiJqb2huIiwiYXVkIjoiaHR0cHM6Ly9nYWxlbmUub3JnOjg0NDMvZ3JvdXAvYXV0aC8iLCJwZXJtaXNzaW9ucyI6WyJwcmVzZW50Il0sImlhdCI6MTY0NTMxMDQ2OSwiZXhwIjoyOTA2NzUwNDY5LCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjEyMzQvIn0.";
@@ -476,7 +510,7 @@ mod tests {
 
         let subgroups = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJqb2huIiwiYXVkIjoiaHR0cHM6Ly9nYWxlbmUub3JnOjg0NDMvZ3JvdXAvYXV0aC8iLCJpbmNsdWRlLXN1Ymdyb3VwcyI6dHJ1ZSwicGVybWlzc2lvbnMiOlsicHJlc2VudCJdLCJpYXQiOjE2NDUzMTAyOTQsImV4cCI6MjkwNjc1MDI5NCwiaXNzIjoiaHR0cDovL2xvY2FsaG9zdDoxMjM0LyJ9.ty4B7cJPCGJPMadwOCNMGQirIByj1L9AxWiDFnBm5wA";
         let tok = parse(subgroups, &keys).unwrap().unwrap();
-        tok.check("galene.org:8443", "auth/subgroup").unwrap();
+        tok.grant("galene.org:8443", "auth/subgroup").unwrap();
 
         // tampered signature
         let tampered = format!("{}x", &good[..good.len() - 1]);
@@ -489,15 +523,15 @@ mod tests {
         assert!(parse("e30.e30.x", &keys).is_err());
     }
 
-    fn sign(header: &str, claims: &str, sk: &p256::ecdsa::SigningKey) -> String {
+    fn sign(header: &str, claims: &str, sk: &SigningKey) -> String {
         let msg = format!("{}.{}", RAW_URL.encode(header), RAW_URL.encode(claims));
-        let sig: p256::ecdsa::Signature = sk.sign(msg.as_bytes());
+        let sig: Signature = sk.sign(msg.as_bytes());
         format!("{msg}.{}", RAW_URL.encode(sig.to_bytes()))
     }
 
     #[test]
     fn jwt_es256_and_claims() {
-        let sk = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let sk = SigningKey::from_slice(&[7u8; 32]).unwrap();
         let point = sk.verifying_key().to_sec1_point(false);
         let jwk = |kid: &str| {
             obj(&format!(
@@ -506,7 +540,7 @@ mod tests {
                 RAW_URL.encode(point.y().unwrap())
             ))
         };
-        let other = p256::ecdsa::SigningKey::from_slice(&[8u8; 32]).unwrap();
+        let other = SigningKey::from_slice(&[8u8; 32]).unwrap();
         let p2 = other.verifying_key().to_sec1_point(false);
         let wrong = obj(&format!(
             r#"{{"kty":"EC","alg":"ES256","crv":"P-256","kid":"k2","x":"{}","y":"{}"}}"#,
@@ -520,11 +554,11 @@ mod tests {
                 now + 60
             )
         };
-        let keys = vec![wrong.clone(), jwk("k1")];
+        let keys = vec![wrong, jwk("k1")];
 
         let t = sign(r#"{"alg":"ES256"}"#, &claims(""), &sk);
         let tok = parse(&t, &keys).unwrap().unwrap();
-        assert_eq!(tok.check("h", "g").unwrap(), (String::new(), vec![]));
+        assert_eq!(tok.grant("h", "g").unwrap(), Grant::default());
         // kid selects the key
         let t = sign(r#"{"alg":"ES256","kid":"k1"}"#, &claims(""), &sk);
         assert!(parse(&t, &keys).unwrap().is_some());
@@ -546,21 +580,23 @@ mod tests {
         assert!(check(&format!(r#"{{"exp":{},"iat":{}}}"#, now + 60, now + 2)).is_ok());
 
         let tok = check(&claims(r#","sub":3"#)).unwrap().unwrap();
-        assert!(tok.check("h", "g").is_err());
+        assert!(tok.grant("h", "g").is_err());
         let tok = check(&format!(r#"{{"exp":{},"aud":[1]}}"#, now + 60))
             .unwrap()
             .unwrap();
-        assert!(tok.check("", "g").is_err());
+        assert!(tok.grant("", "g").is_err());
         let tok = check(&format!(
             r#"{{"exp":{},"aud":"https://h/group/g/","permissions":["op",1]}}"#,
             now + 60
         ))
         .unwrap()
         .unwrap();
-        assert!(tok.check("", "g").is_err());
+        assert!(tok.grant("", "g").is_err());
     }
 }
 
 #[cfg(test)]
 #[path = "../../../../tests/galene/token/jwt_test.rs"]
+#[expect(deprecated, reason = "Galène's test checks tokens with check")]
+#[expect(clippy::absolute_paths, reason = "Galène's test, kept as ported")]
 mod galene_jwt_test;

@@ -2,6 +2,7 @@
 //! authorisation code of `group/group.go`.
 
 use std::collections::BTreeMap;
+use std::mem;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
@@ -12,8 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
 
+use crate::error::UNKNOWN_PERMISSION;
 use crate::token::{self, TokenStore};
-use crate::{Error, JsonObject, NotAuthorised, Password, UNKNOWN_PERMISSION, is_false, is_zero};
+use crate::{Error, Grant, JsonObject, NotAuthorised, Password, files, json, throttle};
 
 /// The history age used when `max-history-age` is not set.
 pub const DEFAULT_MAX_HISTORY_AGE: Duration = Duration::from_secs(4 * 3600);
@@ -37,6 +39,7 @@ fn named_permissions(name: &str) -> Option<&'static [&'static str]> {
 /// A user's permissions: either a named set (`"op"`, `"present"`, ...) or
 /// an explicit list of permissions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Permissions {
     /// No permissions given (JSON `null`, or the field is absent).
     #[default]
@@ -48,8 +51,12 @@ pub enum Permissions {
 }
 
 impl Permissions {
-    /// A named permission set; fails with [`Error::UnknownPermission`] if
-    /// the name is unknown.
+    /// A named permission set: `"op"`, `"present"`, `"message"`,
+    /// `"observe"`, `"caption"` or `"admin"`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownPermission`] for any other name.
     pub fn named(name: &str) -> Result<Self, Error> {
         named_permissions(name)
             .map(|_| Permissions::Named(name.to_string()))
@@ -59,6 +66,7 @@ impl Permissions {
     /// Expands to the list of permissions granted.  Named sets gain
     /// `record` (for `op`) when the group allows recording, and `token`
     /// (for `present`) when the group has unrestricted tokens.
+    #[must_use]
     pub fn permissions(&self, desc: Option<&Description>) -> Vec<String> {
         let name = match self {
             Permissions::Unset => return Vec::new(),
@@ -68,7 +76,7 @@ impl Permissions {
         let mut perms: Vec<String> = named_permissions(name)
             .unwrap_or_default()
             .iter()
-            .map(|s| s.to_string())
+            .map(ToString::to_string)
             .collect();
         let has = |perms: &[String], p: &str| perms.iter().any(|x| x == p);
         if desc.is_some_and(|d| d.allow_recording) && has(&perms, "op") && !has(&perms, "record") {
@@ -102,9 +110,11 @@ impl<'de> Deserialize<'de> for Permissions {
                 Some(_) => Ok(Permissions::Named(s)),
                 None => Err(de::Error::custom(UNKNOWN_PERMISSION)),
             },
-            v => Vec::<String>::deserialize(v)
-                .map(Permissions::List)
-                .map_err(de::Error::custom),
+            v @ (Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_)) => {
+                Vec::<String>::deserialize(v)
+                    .map(Permissions::List)
+                    .map_err(de::Error::custom)
+            }
         }
     }
 }
@@ -112,6 +122,10 @@ impl<'de> Deserialize<'de> for Permissions {
 /// A user entry in a group description or in `config.json`.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "Galène's user format; other crates build it with struct update syntax"
+)]
 pub struct UserDescription {
     /// The user's password.
     pub password: Password,
@@ -136,6 +150,7 @@ impl Serialize for UserDescription {
 /// An entry of the obsolete `op`, `presenter` and `other` fields.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+#[non_exhaustive]
 pub struct ClientPattern {
     /// The username; empty for a wildcard entry.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -145,10 +160,18 @@ pub struct ClientPattern {
     pub password: Option<Password>,
 }
 
+#[expect(
+    clippy::ref_option,
+    reason = "serde's skip_serializing_if passes &field"
+)]
 fn is_empty_users(u: &Option<BTreeMap<String, UserDescription>>) -> bool {
     u.as_ref().is_none_or(BTreeMap::is_empty)
 }
 
+#[expect(
+    clippy::ref_option,
+    reason = "serde's skip_serializing_if passes &field"
+)]
 fn is_empty_keys(k: &Option<Vec<JsonObject>>) -> bool {
     k.as_ref().is_none_or(Vec::is_empty)
 }
@@ -182,21 +205,21 @@ pub struct Description {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub comment: String,
     /// Whether to display the group on the landing page.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "json::is_false")]
     pub public: bool,
     /// A URL to redirect the group to.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub redirect: String,
     /// The maximum number of simultaneous clients; unlimited if 0.
-    #[serde(rename = "max-clients", skip_serializing_if = "is_zero")]
+    #[serde(rename = "max-clients", skip_serializing_if = "json::is_zero")]
     pub max_clients: i64,
     /// The maximum number of simultaneous clients with the same non-empty
     /// username, operators excepted (as for `max-clients`), counted in the
     /// group and its auto-subgroups together; unlimited if 0.  Not in Galène.
-    #[serde(rename = "max-clients-per-user", skip_serializing_if = "is_zero")]
+    #[serde(rename = "max-clients-per-user", skip_serializing_if = "json::is_zero")]
     pub max_clients_per_user: i64,
     /// The time, in seconds, for which history entries are kept.
-    #[serde(rename = "max-history-age", skip_serializing_if = "is_zero")]
+    #[serde(rename = "max-history-age", skip_serializing_if = "json::is_zero")]
     pub max_history_age: i64,
     /// Time after which joining is no longer allowed.
     #[serde(
@@ -212,19 +235,19 @@ pub struct Description {
     )]
     pub not_before: Option<OffsetDateTime>,
     /// Whether recording is allowed.
-    #[serde(rename = "allow-recording", skip_serializing_if = "is_false")]
+    #[serde(rename = "allow-recording", skip_serializing_if = "json::is_false")]
     pub allow_recording: bool,
     /// Whether presenters may create tokens.
-    #[serde(rename = "unrestricted-tokens", skip_serializing_if = "is_false")]
+    #[serde(rename = "unrestricted-tokens", skip_serializing_if = "json::is_false")]
     pub unrestricted_tokens: bool,
     /// Whether subgroups are created on the fly.
-    #[serde(rename = "auto-subgroups", skip_serializing_if = "is_false")]
+    #[serde(rename = "auto-subgroups", skip_serializing_if = "json::is_false")]
     pub auto_subgroups: bool,
     /// Whether to lock the group when the last op logs out.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "json::is_false")]
     pub autolock: bool,
     /// Whether to kick all users when the last op logs out.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "json::is_false")]
     pub autokick: bool,
     /// Users allowed to log in.  `Some(empty)` is distinct from `None` for
     /// the sanitisation check, as in Go.
@@ -256,15 +279,19 @@ pub struct Description {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub other: Vec<ClientPattern>,
     /// Obsolete, converted to `auto-subgroups` when read from disk.
-    #[serde(rename = "allow-subgroups", skip_serializing_if = "is_false")]
+    #[serde(rename = "allow-subgroups", skip_serializing_if = "json::is_false")]
     pub allow_subgroups: bool,
     /// Obsolete and ignored.
-    #[serde(rename = "allow-anonymous", skip_serializing_if = "is_false")]
+    #[serde(rename = "allow-anonymous", skip_serializing_if = "json::is_false")]
     pub allow_anonymous: bool,
 }
 
 /// The credentials presented by a client.
 #[derive(Clone, Debug, Default)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "other crates, Galène's tests among them, build it with struct update syntax"
+)]
 pub struct ClientCredentials {
     /// Set for server-internal clients (e.g. the disk writer).
     pub system: bool,
@@ -275,7 +302,7 @@ pub struct ClientCredentials {
     /// A stateful or JWT token; empty if none.
     pub token: String,
     /// The address they came from, which wrong passwords count against
-    /// ([`throttle`](crate::throttle)); `None` when unknown: then they
+    /// ([`throttle`]); `None` when unknown: then they
     /// count for everyone.
     pub sender: Option<IpAddr>,
 }
@@ -298,6 +325,7 @@ pub(crate) fn clean_rooted(name: &str) -> String {
 /// Whether `name` is a valid group name: non-empty, no backslashes, and
 /// already in canonical form (no `.`/`..` components, no leading, trailing
 /// or doubled slashes).
+#[must_use]
 pub fn valid_group_name(name: &str) -> bool {
     if name.contains('\\') {
         return false;
@@ -312,6 +340,7 @@ fn valid_username(username: &str) -> bool {
 
 impl Description {
     /// The time for which chat history is kept.
+    #[must_use]
     pub fn max_history_age(&self) -> Duration {
         if self.max_history_age != 0 {
             Duration::from_secs(self.max_history_age.max(0) as u64)
@@ -322,6 +351,7 @@ impl Description {
 
     /// Whether `self` and `other` were read from the same version of the
     /// same file (Go's `descriptionMatch`).
+    #[must_use]
     pub fn same_version(&self, other: &Description) -> bool {
         self.file_name == other.file_name
             && self.file_size == other.file_size
@@ -329,6 +359,7 @@ impl Description {
     }
 
     /// Whether there is a user entry with the given username.
+    #[must_use]
     pub fn user_exists(&self, username: &str) -> bool {
         self.users
             .as_ref()
@@ -336,7 +367,7 @@ impl Description {
     }
 
     pub(crate) fn etag(&self) -> String {
-        crate::make_etag(
+        files::make_etag(
             self.file_size,
             self.mod_time.unwrap_or(SystemTime::UNIX_EPOCH),
         )
@@ -356,9 +387,9 @@ impl Description {
             self.allow_subgroups = false;
         }
         for (patterns, perm) in [
-            (std::mem::take(&mut self.op), "op"),
-            (std::mem::take(&mut self.presenter), "present"),
-            (std::mem::take(&mut self.other), "message"),
+            (mem::take(&mut self.op), "op"),
+            (mem::take(&mut self.presenter), "present"),
+            (mem::take(&mut self.other), "message"),
         ] {
             for p in patterns {
                 let user = UserDescription {
@@ -397,7 +428,7 @@ impl Description {
             .as_ref()
             .ok_or_else(|| Error::other("username not provided"))?;
         if let Some(u) = self.users.as_ref().and_then(|u| u.get(username)) {
-            return if crate::throttle::matches(
+            return if throttle::matches(
                 group,
                 username,
                 &u.password,
@@ -412,14 +443,8 @@ impl Description {
         // The wildcard password, whatever the username: guesses count as one account's.
         match &self.wildcard_user {
             Some(w)
-                if crate::throttle::matches(
-                    group,
-                    "*",
-                    &w.password,
-                    &creds.password,
-                    creds.sender,
-                )
-                .unwrap_or(false) =>
+                if throttle::matches(group, "*", &w.password, &creds.password, creds.sender)
+                    .unwrap_or(false) =>
             {
                 Ok(&w.permissions)
             }
@@ -428,13 +453,73 @@ impl Description {
     }
 
     /// Authenticates `creds` against this description of group `group`,
-    /// returning the username and permissions.
+    /// returning what they grant: the username and permissions.
     ///
     /// `canonical_host` is the configuration's `canonicalHost`, used to check
-    /// JWT audiences (empty accepts any host).  Errors are
-    /// [`Error::UsernameRequired`], [`Error::NotAuthorised`] (wrong
-    /// credentials, invalid token, taken or invalid username) or other
-    /// errors (e.g. a malformed password entry).
+    /// JWT audiences (empty accepts any host).  A token, if any, is checked
+    /// first; else the username and password, against the user of that name
+    /// or else the wildcard user. Wrong passwords count against
+    /// `creds.sender` in the [`throttle`]. Password hashing may take a while:
+    /// this blocks the calling thread.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::UsernameRequired`] for a token that names no user, given
+    ///   without a username.
+    /// - [`Error::NotAuthorised`]: a wrong password (or any, while the
+    ///   throttle holds the account), an unknown user, an invalid token or one
+    ///   for another group, a username a declared user already has (with a
+    ///   token that names none), or an invalid username.
+    /// - [`Error::Other`] without a username or a token, or for a user entry
+    ///   whose password is malformed.
+    pub fn authenticate(
+        &self,
+        group: &str,
+        creds: &ClientCredentials,
+        canonical_host: &str,
+        tokens: &TokenStore,
+    ) -> Result<Grant, Error> {
+        let not_authorised = |e: Error| Error::from(NotAuthorised::Token(e.to_string()));
+        let grant = if !creds.token.is_empty() {
+            let keys = self.auth_keys.as_deref().unwrap_or_default();
+            let tok = token::parse(&creds.token, keys, tokens).map_err(not_authorised)?;
+            if creds.username.is_none() && tok.needs_username() {
+                return Err(Error::UsernameRequired);
+            }
+            let mut grant = tok.grant(canonical_host, group).map_err(not_authorised)?;
+            if let (true, Some(u)) = (grant.username.is_empty(), &creds.username) {
+                if self.user_exists(u) {
+                    return Err(NotAuthorised::DuplicateUsername.into());
+                }
+                grant.username.clone_from(u);
+            }
+            grant
+        } else if let Some(u) = &creds.username {
+            Grant {
+                username: u.clone(),
+                permissions: self
+                    .password_permission(group, creds)?
+                    .permissions(Some(self)),
+            }
+        } else {
+            return Err(Error::other("neither username nor token provided"));
+        };
+        if !valid_username(&grant.username) {
+            return Err(NotAuthorised::InvalidUsername.into());
+        }
+        Ok(grant)
+    }
+
+    /// Authenticates `creds` against this description of group `group`,
+    /// returning the username and permissions.  See [`Description::authenticate`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Description::authenticate`].
+    #[deprecated(
+        since = "0.4.0",
+        note = "use `authenticate`, whose result has named fields"
+    )]
     pub fn get_permission(
         &self,
         group: &str,
@@ -442,33 +527,8 @@ impl Description {
         canonical_host: &str,
         tokens: &TokenStore,
     ) -> Result<(String, Vec<String>), Error> {
-        let not_authorised = |e: Error| Error::from(NotAuthorised::Token(e.to_string()));
-        let (username, perms) = if !creds.token.is_empty() {
-            let keys = self.auth_keys.as_deref().unwrap_or_default();
-            let tok = token::parse(&creds.token, keys, tokens).map_err(not_authorised)?;
-            if creds.username.is_none() && tok.needs_username() {
-                return Err(Error::UsernameRequired);
-            }
-            let (mut username, perms) = tok.check(canonical_host, group).map_err(not_authorised)?;
-            if let (true, Some(u)) = (username.is_empty(), &creds.username) {
-                if self.user_exists(u) {
-                    return Err(NotAuthorised::DuplicateUsername.into());
-                }
-                username = u.clone();
-            }
-            (username, perms)
-        } else if let Some(u) = &creds.username {
-            let perms = self
-                .password_permission(group, creds)?
-                .permissions(Some(self));
-            (u.clone(), perms)
-        } else {
-            return Err(Error::other("neither username nor token provided"));
-        };
-        if !valid_username(&username) {
-            return Err(NotAuthorised::InvalidUsername.into());
-        }
-        Ok((username, perms))
+        self.authenticate(group, creds, canonical_host, tokens)
+            .map(|g| (g.username, g.permissions))
     }
 }
 
@@ -482,7 +542,7 @@ mod tests {
     }
 
     fn perms_eq(a: Vec<String>, b: &[&str]) -> bool {
-        let mut b: Vec<String> = b.iter().map(|s| s.to_string()).collect();
+        let mut b: Vec<String> = b.iter().map(ToString::to_string).collect();
         b.sort();
         sorted(a) == b
     }
@@ -669,7 +729,7 @@ mod tests {
             creds("john", "foo"),
             creds("james", "foo"),
         ] {
-            let r = d.get_permission("", &c, "", &tokens);
+            let r = d.authenticate("", &c, "", &tokens);
             assert!(matches!(r, Err(Error::NotAuthorised(_))), "{c:?} {r:?}");
         }
         let good: &[(&str, &str, &[&str])] = &[
@@ -686,13 +746,13 @@ mod tests {
             ("speech-to-text", "", &["caption"]),
         ];
         for (u, p, perms) in good {
-            let (user, got) = d.get_permission("", &creds(u, p), "", &tokens).unwrap();
-            assert_eq!(&user, u);
-            assert!(perms_eq(got, perms), "{u}");
+            let grant = d.authenticate("", &creds(u, p), "", &tokens).unwrap();
+            assert_eq!(&grant.username, u);
+            assert!(perms_eq(grant.permissions, perms), "{u}");
         }
-        let r = d.get_permission("", &ClientCredentials::default(), "", &tokens);
+        let r = d.authenticate("", &ClientCredentials::default(), "", &tokens);
         assert!(matches!(r, Err(Error::Other(_))));
-        let r = d.get_permission("", &creds("../x", "foo"), "", &tokens);
+        let r = d.authenticate("", &creds("../x", "foo"), "", &tokens);
         assert!(matches!(
             r,
             Err(Error::NotAuthorised(NotAuthorised::InvalidUsername))
@@ -772,4 +832,14 @@ mod tests {
 
 #[cfg(test)]
 #[path = "../../../tests/galene/group/description_test.rs"]
+#[expect(
+    deprecated,
+    reason = "Galène's test uses the store's Go-shaped methods"
+)]
+#[expect(
+    clippy::absolute_paths,
+    clippy::fn_params_excessive_bools,
+    clippy::redundant_closure_for_method_calls,
+    reason = "Galène's test, kept as ported"
+)]
 mod galene_description_test;

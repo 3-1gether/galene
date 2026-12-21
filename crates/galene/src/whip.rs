@@ -1,29 +1,32 @@
 //! WHIP ingest (webserver/whip.go, rtpconn/whipclient.go): OBS and friends publish into a
 //! group over plain HTTP.
 
+use std::any::Any;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
 use aes::Aes128;
-use aes::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
+use aes::cipher::{Block, KeyInit};
+use axum::body;
 use axum::extract::{ConnectInfo, Request};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use galene_ice::{Holder, IceServer};
 use parking_lot::Mutex;
 use rtc::sdp::SessionDescription;
 use serde_json::{Map, Value};
+use tokio::task;
 
-use galene_ice::{Holder, IceServer};
-
-use crate::config::Creds;
+use crate::config::ClientCredentials;
 use crate::group::{self, Client, Group, JoinError};
-use crate::media::{PcEvent, UpConn, UpTrack, new_up_conn};
+use crate::media::{self, PeerConnectionEvent, UpConn, UpTrack};
+use crate::precondition;
 use crate::sdpfrag::{self, SdpFrag};
-use crate::web::{bearer, origin_allowed, parse_group_name, sender};
-use crate::{precondition, server};
+use crate::web::{self, Origins};
 
 const SDP_LIMIT: usize = 1024 * 1024;
 
@@ -34,7 +37,13 @@ pub(crate) fn new_id() -> String {
     B64.encode(rand::random::<[u8; 16]>())
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "Galène's test calls it for Go's obfuscate and deobfuscate"
+)]
 pub(crate) fn crypt(id: &str, encrypt: bool) -> Option<String> {
+    use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt};
+
     let block: [u8; 16] = B64.decode(id).ok()?.try_into().ok()?;
     let mut b = Block::<Aes128>::from(block);
     if encrypt {
@@ -54,6 +63,8 @@ struct State {
     etag: String,
 }
 
+/// A WHIP session: a member of a group that publishes one stream, made by a `POST` to the
+/// group's WHIP endpoint and ended by a `DELETE` of its resource.
 pub struct WhipClient {
     id: String,
     token: String,
@@ -121,19 +132,19 @@ impl Client for WhipClient {
         };
         let Some(g) = g else { return };
         if let Some(conn) = conn {
-            for c in g.get_clients(Some(&self.id)) {
+            for c in g.clients(Some(&self.id)) {
                 c.push_conn(&g, &conn.id, None, vec![], "");
             }
             tokio::spawn(async move { conn.close().await });
         }
-        group::del_client(&g, self);
+        group::delete_client(&g, self);
     }
 }
 
 fn cors(headers: &HeaderMap, res: &mut Response) {
     res.headers_mut()
         .append(header::VARY, HeaderValue::from_static("Origin"));
-    if let Some(Some(origin)) = origin_allowed(headers, false)
+    if let Some(Some(origin)) = web::origin_allowed(headers, Origins::Clients)
         && let Ok(v) = HeaderValue::from_str(&origin)
     {
         res.headers_mut()
@@ -143,6 +154,7 @@ fn cors(headers: &HeaderMap, res: &mut Response) {
 
 /// A `Link` header value advertising one URL of an ICE server; empty if it is neither
 /// STUN nor TURN (formatICEServer in Go).
+#[must_use]
 pub fn format_ice_server(server: &IceServer, u: &str) -> String {
     let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let Some((scheme, _)) = u.split_once(':') else {
@@ -165,7 +177,7 @@ pub fn format_ice_server(server: &IceServer, u: &str) -> String {
 /// `Link` headers advertising our ICE servers (whipICEServers in Go), with a credential of the
 /// built-in TURN server for the session `id`.
 fn ice_links(res: &mut Response, id: &str) {
-    for s in server().ice_servers(Holder::Client(id)) {
+    for s in crate::server().ice_servers(Holder::Client(id)) {
         for u in &s.urls {
             let v = format_ice_server(&s, u);
             if let Ok(v) = HeaderValue::from_str(&v)
@@ -181,8 +193,13 @@ fn status(code: StatusCode, msg: &'static str) -> Response {
     (code, msg).into_response()
 }
 
+/// Answers a request to a group's WHIP endpoint, `<dir>/.whip`, or to a session's resource.
+///
+/// `dir` is the group's path (`/group/<name>`), and `rest` what follows `.whip`: empty for the
+/// endpoint (`POST` an offer, `OPTIONS`), or `/` and a session's id for its resource (`PATCH`
+/// ICE candidates or a restart, `DELETE`, `OPTIONS`).
 pub async fn handle(dir: &str, rest: &str, req: Request) -> Response {
-    let Some(name) = parse_group_name("/group/", dir) else {
+    let Some(name) = web::parse_group_name("/group/", dir) else {
         return status(StatusCode::NOT_FOUND, "not found");
     };
     if rest.is_empty() {
@@ -196,7 +213,7 @@ async fn endpoint(name: String, req: Request) -> Response {
     // Only whether it exists: a client joins it below.
     {
         let name = name.clone();
-        match tokio::task::spawn_blocking(move || group::peek(&name)).await {
+        match task::spawn_blocking(move || group::peek(&name)).await {
             Ok(Ok(_)) => {}
             Ok(Err(JoinError::NotFound)) => return status(StatusCode::NOT_FOUND, "not found"),
             _ => return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error"),
@@ -247,13 +264,13 @@ async fn endpoint_inner(name: &str, req: Request) -> Response {
         )
             .into_response();
     }
-    let (token, sender) = (bearer(req.headers()), sender(&req));
+    let (token, sender) = (web::bearer(req.headers()), web::sender(&req));
     let addr = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
     let path = req.uri().path().trim_end_matches('/').to_owned();
-    let Ok(body) = axum::body::to_bytes(req.into_body(), SDP_LIMIT).await else {
+    let Ok(body) = body::to_bytes(req.into_body(), SDP_LIMIT).await else {
         return status(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large");
     };
     let Ok(offer) = String::from_utf8(body.to_vec()) else {
@@ -271,7 +288,7 @@ async fn endpoint_inner(name: &str, req: Request) -> Response {
         me: me.clone(),
         state: Mutex::new(State::default()),
     });
-    let creds = Creds {
+    let creds = ClientCredentials {
         username: Some("whip".into()),
         token,
         sender,
@@ -279,7 +296,7 @@ async fn endpoint_inner(name: &str, req: Request) -> Response {
     };
     let joined = {
         let (name, client) = (name.to_owned(), client.clone());
-        tokio::task::spawn_blocking(move || group::add_client(&name, client, Some(creds))).await
+        task::spawn_blocking(move || group::add_client(&name, client, Some(creds))).await
     };
     // The group the client joined: `g` may be one `peek` made and didn't keep.
     let g = match joined {
@@ -301,24 +318,24 @@ async fn endpoint_inner(name: &str, req: Request) -> Response {
         return status(StatusCode::FORBIDDEN, "Forbidden");
     }
     let etag = format!("\"{}\"", new_id());
-    client.state.lock().etag = etag.clone();
+    client.state.lock().etag.clone_from(&etag);
 
     let weak = client.me.clone();
     let sink = Arc::new(move |e| {
-        if let (PcEvent::Failed { .. }, Some(c)) = (e, weak.upgrade()) {
+        if let (PeerConnectionEvent::Failed { .. }, Some(c)) = (e, weak.upgrade()) {
             c.close();
         }
     });
     let (gg, me) = (g.clone(), id.clone());
     let on_push = Box::new(move |up: &Arc<UpConn>| {
-        for c in gg.get_clients(Some(&me)) {
+        for c in gg.clients(Some(&me)) {
             c.push_conn(&gg, &up.id, Some(up.clone()), up.tracks(), "");
         }
     });
-    let cfg = server().pc_config(g.description().codecs.clone());
+    let cfg = crate::server().peer_connection_config(g.description().codecs.clone());
     let username = client.username();
-    let up = match new_up_conn(&cfg, &id, "", &id, &username, offer, sink, on_push).await {
-        Ok((up, _)) => up,
+    let up = match media::new_up_conn(&cfg, &id, "", &id, &username, offer, sink, on_push).await {
+        Ok(answered) => answered.conn,
         Err(e) => {
             log::info!("WHIP offer: {e}");
             client.close();
@@ -351,14 +368,16 @@ async fn endpoint_inner(name: &str, req: Request) -> Response {
 async fn resource(name: String, obfuscated: &str, req: Request) -> Response {
     let headers = req.headers().clone();
     let found = crypt(obfuscated, false).and_then(|id| {
-        let c = group::get(&name)?.get_client(&id)?;
-        let arc: Arc<dyn std::any::Any + Send + Sync> = c;
+        let c = group::get(&name)?.client(&id)?;
+        let arc: Arc<dyn Any + Send + Sync> = c;
         arc.downcast::<WhipClient>().ok()
     });
     let Some(c) = found else {
         return status(StatusCode::NOT_FOUND, "not found");
     };
-    if !c.token.is_empty() && !galene_config::constant_time_compare(&bearer(&headers), &c.token) {
+    if !c.token.is_empty()
+        && !galene_config::constant_time_compare(&web::bearer(&headers), &c.token)
+    {
         return status(StatusCode::FORBIDDEN, "Forbidden");
     }
     let mut res = resource_inner(&c, req).await;
@@ -413,14 +432,16 @@ async fn resource_inner(c: &Arc<WhipClient>, req: Request) -> Response {
         )
             .into_response();
     }
-    let Ok(body) = axum::body::to_bytes(req.into_body(), SDP_LIMIT).await else {
+    let Ok(body) = body::to_bytes(req.into_body(), SDP_LIMIT).await else {
         return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
     };
-    let mut frag = SdpFrag::default();
-    if let Err(e) = frag.unmarshal(&body) {
-        log::info!("WHIP trickle ICE: {e}");
-        return status(StatusCode::BAD_REQUEST, "bad request");
-    }
+    let frag = match SdpFrag::try_from(&body[..]) {
+        Ok(frag) => frag,
+        Err(e) => {
+            log::info!("WHIP trickle ICE: {e}");
+            return status(StatusCode::BAD_REQUEST, "bad request");
+        }
+    };
     let Some(up) = c.state.lock().conn.clone() else {
         return status(StatusCode::NOT_FOUND, "not found");
     };
@@ -428,7 +449,7 @@ async fn resource_inner(c: &Arc<WhipClient>, req: Request) -> Response {
     let Some(remote) = remote else {
         return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
     };
-    if frag.ufrag_pwd() != sdpfrag::sdp_ufrag_pwd(&remote) {
+    if frag.ice_credentials() != sdpfrag::sdp_ice_credentials(&remote) {
         // ICE restart: the client changed its credentials.
         let (offer, _) = sdpfrag::patch_sdp(remote, &frag);
         let answer = match up.renegotiate(offer.marshal()).await {
@@ -445,7 +466,7 @@ async fn resource_inner(c: &Arc<WhipClient>, req: Request) -> Response {
             return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
         };
         let etag = format!("\"{}\"", new_id());
-        c.state.lock().etag = etag.clone();
+        c.state.lock().etag.clone_from(&etag);
         return (
             [
                 (
@@ -467,7 +488,7 @@ async fn resource_inner(c: &Arc<WhipClient>, req: Request) -> Response {
 }
 
 fn parse_sdp(s: &str) -> Option<SessionDescription> {
-    SessionDescription::unmarshal(&mut std::io::Cursor::new(s.as_bytes())).ok()
+    SessionDescription::unmarshal(&mut io::Cursor::new(s.as_bytes())).ok()
 }
 
 #[cfg(test)]
@@ -489,7 +510,7 @@ mod tests {
         // sdpfrag module; same fragment, same checks.
         let mut f = SdpFrag::default();
         f.unmarshal(b"a=ice-ufrag:abc\r\na=ice-pwd:secret\r\nm=audio 9 RTP/AVP 0\r\na=mid:0\r\na=candidate:1 1 udp 1 10.0.0.1 5000 typ host\r\n").unwrap();
-        assert_eq!(f.ufrag_pwd().0, "abc");
+        assert_eq!(f.ice_credentials().username_fragment, "abc");
         let candidates = f.all_candidates();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].sdp_mid.as_deref(), Some("0"));
@@ -502,7 +523,7 @@ mod tests {
             "v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=ice-ufrag:abc\r\na=ice-pwd:secret\r\n"
         );
         assert_eq!(
-            bearer(&{
+            web::bearer(&{
                 let mut h = HeaderMap::new();
                 h.insert(
                     header::AUTHORIZATION,

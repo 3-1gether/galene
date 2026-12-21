@@ -1,68 +1,94 @@
 //! HTTP(S) front end (webserver/webserver.go): static files, group pages, status, the
 //! WebSocket endpoint, recordings, the admin API and WHIP.
 
+#[cfg(feature = "recording")]
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 #[cfg(feature = "recording")]
 use std::time::SystemTime;
+use std::{fmt, fs, io};
 
-use axum::Router;
+#[cfg(feature = "recording")]
+use axum::body;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Request};
 #[cfg(feature = "recording")]
 use axum::http::Method;
 use axum::http::request::Parts;
-use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{self, Extensions, HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
+use axum::{Router, middleware, routing};
+use axum_server::tls_rustls::RustlsConfig;
+use base64::engine::general_purpose::STANDARD;
+use tokio::net::{self, TcpListener};
+#[cfg(any(feature = "group-pages", feature = "recording"))]
+use tokio::task;
+use tokio::time;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
+#[cfg(feature = "recording")]
+use url::form_urlencoded;
 
-use crate::config;
+#[cfg(feature = "admin-api")]
+use crate::api;
 #[cfg(feature = "group-pages")]
 use crate::group::{self, JoinError, StatusFor};
-use crate::{app, server};
+#[cfg(feature = "whip")]
+use crate::whip;
+use crate::{client, config};
 
+/// The server's HTTP routes, as [`serve`] serves them.
+///
+/// They are `/ws` (Galène's protocol), those of the features built (`/group/...`,
+/// `/public-groups.json`, `/galene-api/...`, `/recordings/...`), the [`App`](crate::App)'s, and
+/// the static files for any other path.
+///
+/// # Panics
+///
+/// If one of the app's routes has the same path as one of Galène's, as axum's `Router::merge`
+/// does.
 pub fn router() -> Router {
     #[allow(unused_mut, reason = "with no optional parts")]
-    let mut r = Router::new().route("/ws", axum::routing::any(ws));
+    let mut r = Router::new().route("/ws", routing::any(ws));
     #[cfg(feature = "group-pages")]
     {
-        r = r.route("/public-groups.json", axum::routing::get(public_groups));
+        r = r.route("/public-groups.json", routing::get(public_groups));
     }
     #[cfg(feature = "recording")]
     {
         r = r
             .route(
                 "/recordings",
-                axum::routing::any(|| async { Redirect::permanent("/recordings/") }),
+                routing::any(|| async { Redirect::permanent("/recordings/") }),
             )
-            .route("/recordings/", axum::routing::any(recordings))
-            .route("/recordings/{*rest}", axum::routing::any(recordings));
+            .route("/recordings/", routing::any(recordings))
+            .route("/recordings/{*rest}", routing::any(recordings));
     }
     #[cfg(any(feature = "group-pages", feature = "whip"))]
     {
         r = r
-            .route("/group/", axum::routing::any(group_page))
-            .route("/group/{*rest}", axum::routing::any(group_page));
+            .route("/group/", routing::any(group_page))
+            .route("/group/{*rest}", routing::any(group_page));
     }
     #[cfg(feature = "admin-api")]
     {
-        r = r.route(
-            "/galene-api/{*rest}",
-            axum::routing::any(crate::api::handle),
-        );
+        r = r.route("/galene-api/{*rest}", routing::any(api::handle));
     }
-    r.merge((app().routes)())
+    r.merge((crate::app().routes)())
         .fallback(static_files)
-        .layer(axum::middleware::map_request(host_from_authority))
+        .layer(middleware::map_request(host_from_authority))
 }
 
 /// Who sent `req`, for [`galene_config::throttle`]: someone guessing a password then makes only
-/// themselves wait. `None` without the peer's address (a request made in-process), which counts
-/// for everyone. Compared, never stored or logged.
-pub fn sender<B>(req: &axum::http::Request<B>) -> Option<IpAddr> {
+/// themselves wait.
+///
+/// `None` without the peer's address (a request made in-process), which counts for everyone.
+/// Behind a reverse proxy on this host, it is the last address in `X-Forwarded-For`, which the
+/// proxy must set. Compared, never stored or logged.
+pub fn sender<B>(req: &http::Request<B>) -> Option<IpAddr> {
     sender_in(req.extensions(), req.headers())
 }
 
@@ -74,6 +100,10 @@ fn sender_in(extensions: &Extensions, headers: &HeaderMap) -> Option<IpAddr> {
 
 /// [`sender`], as an extractor for a handler.
 #[derive(Clone, Copy)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "an extractor that handlers destructure in their arguments, as axum's own"
+)]
 pub struct Sender(pub Option<IpAddr>);
 
 impl<S: Sync> FromRequestParts<S> for Sender {
@@ -102,18 +132,31 @@ fn sender_of(peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
         .unwrap_or(peer)
 }
 
-pub async fn serve(addr: &str) -> std::io::Result<()> {
+/// Serves [`router`] on `addr` (`-http`: `host:port`, or `:port` for every address) until it
+/// fails: over HTTPS, or over HTTP with `-insecure`.
+///
+/// HTTPS uses `cert.pem` and `key.pem` from the data directory, reloaded when they change, or a
+/// self-signed certificate for `localhost` if they aren't there.
+///
+/// # Errors
+///
+/// If `addr` can't be resolved or bound, the certificate can't be read, or serving fails.
+pub async fn serve(addr: &str) -> io::Result<()> {
     let make = router().into_make_service_with_connect_info::<SocketAddr>();
     let addr = resolve(addr).await?;
     // The port, never the address: logs are kept.
     log::info!(
         "{} listening on {} port {}",
-        app().name,
-        if server().insecure { "http" } else { "https" },
+        crate::app().name,
+        if crate::server().insecure {
+            "http"
+        } else {
+            "https"
+        },
         addr.port()
     );
-    if server().insecure {
-        let listener = tokio::net::TcpListener::bind(addr).await?;
+    if crate::server().insecure {
+        let listener = TcpListener::bind(addr).await?;
         axum::serve(listener, make).await
     } else {
         let tls = tls_config().await?;
@@ -135,32 +178,32 @@ async fn host_from_authority(mut req: Request) -> Request {
 }
 
 /// Go accepts ":8443" for "all interfaces".
-async fn resolve(addr: &str) -> std::io::Result<SocketAddr> {
+async fn resolve(addr: &str) -> io::Result<SocketAddr> {
     let addr = if addr.starts_with(':') {
         format!("[::]{addr}")
     } else {
         addr.to_owned()
     };
-    tokio::net::lookup_host(&addr)
+    net::lookup_host(&addr)
         .await?
         .next()
-        .ok_or_else(|| std::io::Error::other(format!("cannot resolve {addr}")))
+        .ok_or_else(|| io::Error::other(format!("cannot resolve {addr}")))
 }
 
 /// data/cert.pem and data/key.pem, reloaded when they change; a self-signed certificate
 /// when they don't exist (as jech/cert does).
-async fn tls_config() -> std::io::Result<axum_server::tls_rustls::RustlsConfig> {
+async fn tls_config() -> io::Result<RustlsConfig> {
     use axum_server::tls_rustls::RustlsConfig;
-    let cert = server().data_dir.join("cert.pem");
-    let key = server().data_dir.join("key.pem");
+    let cert = crate::server().data_dir.join("cert.pem");
+    let key = crate::server().data_dir.join("key.pem");
     if cert.exists() && key.exists() {
         let config = RustlsConfig::from_pem_file(&cert, &key).await?;
         let reloading = config.clone();
         tokio::spawn(async move {
-            let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            let mtime = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
             let mut seen = (mtime(&cert), mtime(&key));
             loop {
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                time::sleep(Duration::from_secs(60)).await;
                 let now = (mtime(&cert), mtime(&key));
                 if now != seen {
                     seen = now;
@@ -174,10 +217,10 @@ async fn tls_config() -> std::io::Result<axum_server::tls_rustls::RustlsConfig> 
     }
     log::info!(
         "No certificate in {}, using a self-signed one",
-        server().data_dir.display()
+        crate::server().data_dir.display()
     );
     let names = vec!["localhost".to_string()];
-    let generated = rcgen::generate_simple_self_signed(names).map_err(std::io::Error::other)?;
+    let generated = rcgen::generate_simple_self_signed(names).map_err(io::Error::other)?;
     RustlsConfig::from_pem(
         generated.cert.pem().into_bytes(),
         generated.signing_key.serialize_pem().into_bytes(),
@@ -211,6 +254,8 @@ pub fn csp(headers: &mut HeaderMap, connect: &str) {
     );
 }
 
+/// A 404 response: the web UI's `404.html`, or a line of text if it has none.
+#[must_use]
 pub fn not_found() -> Response {
     let body = asset("404.html")
         .map(|(b, _)| b)
@@ -232,24 +277,29 @@ fn host(headers: &HeaderMap) -> String {
 }
 
 /// Redirects to the canonical host name if one is configured.
+#[must_use]
 pub fn canonical_redirect(headers: &HeaderMap, path: &str) -> Option<Response> {
-    let canonical = config::conf().canonical_host;
+    let canonical = config::configuration().canonical_host;
     if canonical.is_empty() || host(headers).eq_ignore_ascii_case(&canonical) {
         return None;
     }
     Some(Redirect::permanent(&format!("https://{canonical}{path}")).into_response())
 }
 
-/// The server's external URL. Unlike url::Url (and like Go's url.URL), an empty path
+/// The server's external URL. Unlike `url::Url` (and like Go's `url.URL`), an empty path
 /// stays empty.
+#[non_exhaustive]
 pub struct BaseUrl {
+    /// `http` or `https`.
     pub scheme: String,
+    /// The host, and the port if any, as the request or the proxy URL names them.
     pub host: String,
+    /// The path the server is served under, from the proxy URL; empty for the root.
     pub path: String,
 }
 
-impl std::fmt::Display for BaseUrl {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for BaseUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}://{}{}", self.scheme, self.host, self.path)
     }
 }
@@ -279,8 +329,13 @@ fn parse_url(s: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// The server's external URL, from the request and proxyURL (baseURL in Go).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "Galène's test calls it as Go's baseURL"
+)]
+#[must_use]
 pub fn base_url(tls: bool, host: &str) -> Option<BaseUrl> {
-    let proxy = config::conf().proxy_url;
+    let proxy = config::configuration().proxy_url;
     let mut base = BaseUrl {
         scheme: if tls { "https" } else { "http" }.into(),
         host: host.into(),
@@ -299,12 +354,23 @@ pub fn base_url(tls: bool, host: &str) -> Option<BaseUrl> {
     Some(base)
 }
 
-/// base_url for a request to this server.
+/// [`base_url`] for a request to this server.
+#[must_use]
 pub fn request_base_url(headers: &HeaderMap) -> Option<BaseUrl> {
-    base_url(!server().insecure, &host(headers))
+    base_url(!crate::server().insecure, &host(headers))
 }
 
-/// The token of an `Authorization: Bearer` header (parseBearerToken in Go).
+/// The token of an `Authorization: Bearer` header (parseBearerToken in Go), or empty.
+///
+/// # Examples
+///
+/// ```
+/// use galene::web::parse_bearer_token;
+///
+/// assert_eq!(parse_bearer_token("Bearer abc123"), "abc123");
+/// assert_eq!(parse_bearer_token("Basic dXNlcjpwYXNz"), "");
+/// ```
+#[must_use]
 pub fn parse_bearer_token(auth: &str) -> String {
     auth.split(',')
         .find_map(
@@ -316,6 +382,7 @@ pub fn parse_bearer_token(auth: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The token of the request's `Authorization: Bearer` header, or empty.
 pub fn bearer(headers: &HeaderMap) -> String {
     parse_bearer_token(
         headers
@@ -325,8 +392,20 @@ pub fn bearer(headers: &HeaderMap) -> String {
     )
 }
 
-/// CORS check (CheckOrigin in Go): same host, or listed in allowOrigin / allowAdminOrigin.
-pub fn origin_allowed(headers: &HeaderMap, admin: bool) -> Option<Option<String>> {
+/// The origins a request may come from besides the server's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Origins {
+    /// Those of `allowOrigin`, for the client's requests.
+    Clients,
+    /// Those of `allowAdminOrigin`, for the administrative API.
+    Admin,
+}
+
+/// CORS check (`CheckOrigin` in Go): same host, or listed in `allowOrigin` / `allowAdminOrigin`.
+/// `None` if refused, else the origin to allow in the response, if the request named one.
+#[must_use]
+pub fn origin_allowed(headers: &HeaderMap, origins: Origins) -> Option<Option<String>> {
     let Some(origin) = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok()) else {
         return Some(None);
     };
@@ -337,11 +416,10 @@ pub fn origin_allowed(headers: &HeaderMap, admin: bool) -> Option<Option<String>
             None => h,
         })
     });
-    let conf = config::conf();
-    let allow = if admin {
-        conf.allow_admin_origin
-    } else {
-        conf.allow_origin
+    let conf = config::configuration();
+    let allow = match origins {
+        Origins::Clients => conf.allow_origin,
+        Origins::Admin => conf.allow_admin_origin,
     };
     let ok = same_host.is_some_and(|h| h.eq_ignore_ascii_case(&host(headers)))
         || allow.iter().any(|a| a.eq_ignore_ascii_case(origin));
@@ -358,28 +436,32 @@ fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
 
 /// A UI file, from -static if given, else built in.
 fn asset(path: &str) -> Option<(Vec<u8>, String)> {
-    if let Some(dir) = &server().static_dir {
+    if let Some(dir) = &crate::server().static_dir {
         let p = safe_join(dir, path)?;
-        let data = std::fs::read(&p).ok()?;
+        let data = fs::read(&p).ok()?;
         let mime = mime_guess::from_path(&p)
             .first_or_octet_stream()
             .to_string();
         return Some((data, mime));
     }
-    let file = (app().asset)(path.trim_start_matches('/'))?;
+    let file = (crate::app().asset)(path.trim_start_matches('/'))?;
     Some((file.data.into_owned(), file.metadata.mimetype().to_owned()))
 }
 
-/// Serves a UI file.  Galène caches them for 30 minutes; ours change together on an upgrade
-/// and a page must not mix old and new files (the Android app keeps its cache), so they are
-/// revalidated every time, which the ETag (or, with -static, Last-Modified) makes a 304.
+/// Serves the UI file at `path` (relative to the UI's root) from `-static` or the built-in UI, as
+/// an answer to `req`.
+///
+/// Galène caches them for 30 minutes; ours change together on an upgrade, and a page must not
+/// mix old and new files (an app's web view may keep its cache), so they are revalidated every
+/// time, which the ETag (or, with `-static`, Last-Modified) makes a 304. Files under
+/// `third-party/` are cached for a day.
 pub async fn serve_asset(path: &str, req: Request) -> Response {
     let cache = if path.starts_with("third-party/") {
         "max-age=86400"
     } else {
         "no-cache"
     };
-    if let Some(dir) = &server().static_dir {
+    if let Some(dir) = &crate::server().static_dir {
         let Some(p) = safe_join(dir, path) else {
             return not_found();
         };
@@ -395,7 +477,7 @@ pub async fn serve_asset(path: &str, req: Request) -> Response {
             .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
         return res;
     }
-    let Some(file) = (app().asset)(path) else {
+    let Some(file) = (crate::app().asset)(path) else {
         return not_found();
     };
     let etag = format!(
@@ -447,9 +529,9 @@ async fn static_files(req: Request) -> Response {
     let mut rel = path.trim_start_matches('/').to_owned();
     let is_dir = rel.is_empty()
         || rel.ends_with('/')
-        || match &server().static_dir {
+        || match &crate::server().static_dir {
             Some(dir) => safe_join(dir, &rel).is_some_and(|p| p.is_dir()),
-            None => (app().asset)(&format!("{rel}/index.html")).is_some(),
+            None => (crate::app().asset)(&format!("{rel}/index.html")).is_some(),
         };
     if is_dir {
         if !rel.is_empty() && !rel.ends_with('/') {
@@ -458,12 +540,12 @@ async fn static_files(req: Request) -> Response {
         let dir = rel.clone();
         rel.push_str("index.html");
         if asset(&rel).is_none() {
-            if let Some(home) = app().home.filter(|_| rel == "index.html") {
+            if let Some(home) = crate::app().home.filter(|_| rel == "index.html") {
                 return Redirect::to(home).into_response();
             }
             // A directory that is there without an index is forbidden, as in Go; one that isn't
             // there is not found (as /group/<name>/ is, without the group pages).
-            let there = server()
+            let there = crate::server()
                 .static_dir
                 .as_ref()
                 .is_some_and(|d| safe_join(d, &dir).is_some_and(|p| p.is_dir()));
@@ -491,7 +573,19 @@ fn split_path(p: &str) -> (&str, &str, &str) {
     }
 }
 
-/// The group name in a path, cleaned like Go's path.Clean, or None.
+/// The group name in the path `p` after `prefix`, cleaned like Go's `path.Clean`; `None` if `p`
+/// doesn't start with `prefix`, or the name is empty or starts with a dot.
+///
+/// # Examples
+///
+/// ```
+/// use galene::web::parse_group_name;
+///
+/// assert_eq!(parse_group_name("/group/", "/group/a/b/").as_deref(), Some("a/b"));
+/// assert_eq!(parse_group_name("/group/", "/group/a/../b").as_deref(), Some("b"));
+/// assert_eq!(parse_group_name("/group/", "/group/.status"), None);
+/// ```
+#[must_use]
 pub fn parse_group_name(prefix: &str, p: &str) -> Option<String> {
     let name = p.strip_prefix(prefix)?;
     if name.is_empty() || name.starts_with('.') {
@@ -515,7 +609,10 @@ fn group_error(e: JoinError) -> Response {
     match e {
         JoinError::NotFound => not_found(),
         JoinError::User(m) | JoinError::Protocol(m) => (StatusCode::BAD_REQUEST, m).into_response(),
-        other => {
+        other @ (JoinError::NeedUsername(_)
+        | JoinError::DuplicateUsername(_)
+        | JoinError::NotAuthorised(_)
+        | JoinError::Internal(_)) => {
             log::info!("group: {other:?}");
             (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
         }
@@ -535,7 +632,7 @@ async fn group_page(req: Request) -> Response {
         #[cfg(feature = "group-pages")]
         (".status.json", "") => Redirect::permanent(&format!("{dir}/.status")).into_response(),
         #[cfg(feature = "whip")]
-        (".whip", _) => crate::whip::handle(dir, rest, req).await,
+        (".whip", _) => whip::handle(dir, rest, req).await,
         #[cfg(feature = "group-pages")]
         ("", _) => page(&path, req).await,
         _ => not_found(),
@@ -548,7 +645,7 @@ async fn page(path: &str, req: Request) -> Response {
     let Some(name) = parse_group_name("/group/", path) else {
         return not_found();
     };
-    let g = match tokio::task::spawn_blocking({
+    let g = match task::spawn_blocking({
         let name = name.clone();
         move || group::peek(&name)
     })
@@ -591,7 +688,7 @@ async fn group_status(dir: &str, headers: &HeaderMap) -> Response {
     let Some(name) = parse_group_name("/group/", dir) else {
         return not_found();
     };
-    match tokio::task::spawn_blocking(move || group::peek(&name)).await {
+    match task::spawn_blocking(move || group::peek(&name)).await {
         Ok(Ok(g)) => {
             json_response(&g.status(StatusFor::Anyone, request_base_url(headers).as_ref()))
         }
@@ -613,13 +710,13 @@ async fn ws(req: Request) -> Response {
         .map(|c| c.0);
     let sender = peer.map(|p| sender_of(p, req.headers()));
     let addr = peer.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
-    if origin_allowed(req.headers(), false).is_none() {
+    if origin_allowed(req.headers(), Origins::Clients).is_none() {
         return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
     }
     match WebSocketUpgrade::from_request(req, &()).await {
         Ok(upgrade) => upgrade
             .max_message_size(1 << 20)
-            .on_upgrade(move |socket| crate::client::serve(socket, addr, sender)),
+            .on_upgrade(move |socket| client::serve(socket, addr, sender)),
         Err(e) => e.into_response(),
     }
 }
@@ -627,24 +724,37 @@ async fn ws(req: Request) -> Response {
 /// Basic-auth check that the user may record in `group` (checkRecordPermission in Go).
 #[cfg(feature = "recording")]
 fn record_permission(headers: &HeaderMap, sender: Option<IpAddr>, group: &str) -> bool {
-    let Some((user, pass)) = basic_auth(headers) else {
+    let Some(auth) = basic_auth(headers) else {
         return false;
     };
-    config::has_permission_with_password(group, &user, &pass, "record", sender)
+    config::has_permission_with_password(group, &auth.username, &auth.password, "record", sender)
 }
 
-pub fn basic_auth(headers: &HeaderMap) -> Option<(String, String)> {
+/// The credentials of an `Authorization: Basic` header.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BasicAuth {
+    /// The username: what comes before the first colon.
+    pub username: String,
+    /// The password: what comes after it.
+    pub password: String,
+}
+
+/// The credentials of the request's `Authorization: Basic` header, if it has well-formed ones.
+#[must_use]
+pub fn basic_auth(headers: &HeaderMap) -> Option<BasicAuth> {
     use base64::Engine;
     let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let encoded = v
         .strip_prefix("Basic ")
         .or_else(|| v.strip_prefix("basic "))?;
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encoded.trim())
-        .ok()?;
+    let decoded = STANDARD.decode(encoded.trim()).ok()?;
     let s = String::from_utf8(decoded).ok()?;
-    let (u, p) = s.split_once(':')?;
-    Some((u.to_owned(), p.to_owned()))
+    let (username, password) = s.split_once(':')?;
+    Some(BasicAuth {
+        username: username.to_owned(),
+        password: password.to_owned(),
+    })
 }
 
 #[cfg(feature = "recording")]
@@ -659,6 +769,8 @@ fn fail_authentication(realm: &str) -> Response {
 
 #[cfg(feature = "recording")]
 async fn recordings(req: Request) -> Response {
+    use tokio::fs;
+
     let path = req.uri().path().to_owned();
     if let Some(r) = canonical_redirect(req.headers(), &path) {
         return r;
@@ -667,11 +779,11 @@ async fn recordings(req: Request) -> Response {
     if p.is_empty() {
         return (StatusCode::BAD_REQUEST, "Bad group name").into_response();
     }
-    let root = server().recordings_dir.clone();
+    let root = crate::server().recordings_dir.clone();
     let Some(full) = safe_join(&root, p.trim_end_matches('/')) else {
         return (StatusCode::BAD_REQUEST, "Bad character in filename").into_response();
     };
-    let Ok(meta) = tokio::fs::metadata(&full).await else {
+    let Ok(meta) = fs::metadata(&full).await else {
         return not_found();
     };
     let (group, filename) = if meta.is_dir() {
@@ -688,7 +800,7 @@ async fn recordings(req: Request) -> Response {
         return Redirect::permanent(&canonical).into_response();
     }
     let (headers, who) = (req.headers().clone(), sender(&req));
-    let allowed = tokio::task::spawn_blocking({
+    let allowed = task::spawn_blocking({
         let group = group.clone();
         move || record_permission(&headers, who, &group)
     })
@@ -709,7 +821,7 @@ async fn recordings(req: Request) -> Response {
             )
                 .into_response();
         }
-        return tokio::task::spawn_blocking(move || recordings_index(&group, &full))
+        return task::spawn_blocking(move || recordings_index(&group, &full))
             .await
             .unwrap_or_else(|_| {
                 (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
@@ -743,7 +855,7 @@ fn html_escape(s: &str) -> String {
 
 #[cfg(feature = "recording")]
 fn recordings_index(group: &str, dir: &Path) -> Response {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = fs::read_dir(dir) else {
         return not_found();
     };
     let mut files: Vec<(String, u64)> = entries
@@ -761,7 +873,7 @@ fn recordings_index(group: &str, dir: &Path) -> Response {
          <link rel=\"stylesheet\" type=\"text/css\" href=\"/common.css\"/></head><body>\n<table>\n",
         html_escape(group)
     );
-    let escaped_group: String = url::form_urlencoded::byte_serialize(group.as_bytes())
+    let escaped_group: String = form_urlencoded::byte_serialize(group.as_bytes())
         .collect::<String>()
         .replace("%2F", "/");
     for (name, size) in files {
@@ -784,11 +896,12 @@ fn recordings_index(group: &str, dir: &Path) -> Response {
 
 #[cfg(feature = "recording")]
 async fn recordings_action(group: &str, req: Request) -> Response {
-    let Ok(body) = axum::body::to_bytes(req.into_body(), 64 * 1024).await else {
+    use tokio::fs;
+
+    let Ok(body) = body::to_bytes(req.into_body(), 64 * 1024).await else {
         return (StatusCode::BAD_REQUEST, "Couldn't parse request").into_response();
     };
-    let form: std::collections::HashMap<String, String> =
-        url::form_urlencoded::parse(&body).into_owned().collect();
+    let form: HashMap<String, String> = form_urlencoded::parse(&body).into_owned().collect();
     match form.get("q").map(String::as_str) {
         Some("delete") => {
             let filename = form.get("filename").cloned().unwrap_or_default();
@@ -798,11 +911,13 @@ async fn recordings_action(group: &str, req: Request) -> Response {
             if filename.contains('/') || filename.contains('\\') {
                 return (StatusCode::BAD_REQUEST, "Bad character in filename").into_response();
             }
-            let Some(path) = safe_join(&server().recordings_dir, &format!("{group}/{filename}"))
-            else {
+            let Some(path) = safe_join(
+                &crate::server().recordings_dir,
+                &format!("{group}/{filename}"),
+            ) else {
                 return (StatusCode::BAD_REQUEST, "Bad character in filename").into_response();
             };
-            match tokio::fs::remove_file(path).await {
+            match fs::remove_file(path).await {
                 Ok(()) => (
                     StatusCode::SEE_OTHER,
                     [(header::LOCATION, format!("/recordings/{group}/"))],
@@ -862,26 +977,28 @@ mod hardening_tests {
 
     use super::*;
     use base64::Engine;
-    use galene_config::ClientCredentials as Creds;
+    use galene_config::ClientCredentials;
 
     use crate::group::Client;
     use crate::media::{UpConn, UpTrack};
     use crate::protocol::Message;
+    use galene_config::throttle;
+    use std::env;
 
     fn setup() -> (tempfile::TempDir, tempfile::TempDir) {
-        crate::init_test_server(true, &std::env::temp_dir());
+        crate::init_test_server(true, &env::temp_dir());
         let (groups, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        std::fs::write(
+        fs::write(
             data.path().join("config.json"),
             r#"{"users": {"root": {"password": "pw", "permissions": "admin"}}}"#,
         )
         .unwrap();
-        std::fs::write(
+        fs::write(
             groups.path().join("rooms.json"),
             r#"{"auto-subgroups": true, "users": {"u": {"password": "pw"}}}"#,
         )
         .unwrap();
-        crate::config::init(groups.path(), data.path());
+        config::init(groups.path(), data.path());
         (groups, data)
     }
 
@@ -980,7 +1097,7 @@ mod hardening_tests {
         let _serial = crate::SERIAL.lock().await;
         let _dirs = setup();
         let creds = |pw: &str| {
-            Some(Creds {
+            Some(ClientCredentials {
                 username: Some("u".into()),
                 password: pw.into(),
                 ..Default::default()
@@ -1007,17 +1124,14 @@ mod hardening_tests {
             .is_err()
         );
         assert!(group::get("rooms/accepted").is_some());
-        group::del_client(&g, &*c2);
+        group::delete_client(&g, &*c2);
     }
 
     #[tokio::test]
     async fn admin_api_changes_only_from_allowed_origins() {
         let _serial = crate::SERIAL.lock().await;
         let _dirs = setup();
-        let auth = format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode("root:pw")
-        );
+        let auth = format!("Basic {}", STANDARD.encode("root:pw"));
         let put = |origin: &'static str| {
             let auth = auth.clone();
             async move {
@@ -1072,17 +1186,14 @@ mod hardening_tests {
     async fn wrong_passwords_count_against_their_sender() {
         let _serial = crate::SERIAL.lock().await;
         let (_groups, data) = setup();
-        std::fs::write(
+        fs::write(
             data.path().join("config.json"),
             r#"{"users": {"keeper": {"password": "pw", "permissions": "admin"}}}"#,
         )
         .unwrap();
-        galene_config::throttle::enable(true);
+        throttle::enable();
         let get = |from: [u8; 4], password: &str| {
-            let auth = format!(
-                "Basic {}",
-                base64::engine::general_purpose::STANDARD.encode(format!("keeper:{password}"))
-            );
+            let auth = format!("Basic {}", STANDARD.encode(format!("keeper:{password}")));
             let req = Request::builder()
                 .uri("/galene-api/v0/.groups/")
                 .header("Authorization", auth)
@@ -1112,7 +1223,7 @@ mod hardening_tests {
             StatusCode::UNAUTHORIZED,
             "after fifty from all, everyone waits"
         );
-        galene_config::throttle::reset();
+        throttle::reset();
     }
 
     #[test]
@@ -1164,6 +1275,7 @@ mod hardening_tests {
 #[cfg(test)]
 #[cfg(feature = "whip")] // it uses WHIP's helpers
 #[path = "../../../tests/galene/webserver/webserver_test.rs"]
+#[expect(clippy::absolute_paths, reason = "Galène's test, kept as ported")]
 mod galene_webserver_test;
 
 #[cfg(test)]

@@ -1,43 +1,126 @@
 //! An incomplete implementation of RFC 8840 Section 9 (sdpfrag/sdpfrag.go): the ICE
 //! subset of a session description, as exchanged by WHIP trickle ICE and ICE restarts.
 
-use rtc::sdp::SessionDescription;
+use std::{error, fmt, mem};
+
 use rtc::sdp::description::common::Attribute;
+use rtc::sdp::{self, SessionDescription};
 use webrtc::peer_connection::RTCIceCandidateInit;
 
-/// The ICE-related subset of a session description.
+/// The ICE-related subset of a session description (`application/trickle-ice-sdpfrag`), as a
+/// WHIP client sends it in a `PATCH` to trickle candidates or restart ICE.
+///
+/// # Examples
+///
+/// ```
+/// use galene::sdpfrag::SdpFrag;
+///
+/// let frag = SdpFrag::try_from(
+///     &b"a=ice-ufrag:EsAw\r\n\
+///        a=ice-pwd:P2uYro0UCOQ4zxjKXaWCBui1\r\n\
+///        m=audio 9 RTP/AVP 0\r\n\
+///        a=mid:0\r\n\
+///        a=candidate:1 1 udp 2122260223 192.0.2.1 61764 typ host\r\n"[..],
+/// )?;
+/// assert_eq!(frag.ice_credentials().username_fragment, "EsAw");
+/// let candidates = frag.all_candidates();
+/// assert_eq!(candidates[0].sdp_mid.as_deref(), Some("0"));
+/// assert_eq!(candidates[0].username_fragment.as_deref(), Some("EsAw"));
+/// # Ok::<(), galene::sdpfrag::ParseError>(())
+/// ```
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct SdpFrag {
+    /// The session-level ICE username fragment (`a=ice-ufrag`), or empty.
     pub username_fragment: String,
+    /// The session-level ICE password (`a=ice-pwd`), or empty.
     pub password: String,
+    /// The candidates before any media section, each with the session's username fragment.
     pub candidates: Vec<RTCIceCandidateInit>,
+    /// The media sections, in order.
     pub media_descriptions: Vec<MediaDescription>,
 }
 
+/// A media section of an [`SdpFrag`].
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct MediaDescription {
+    /// The `m=` line, without `m=`.
     pub m_line: String,
+    /// The section's media id (`a=mid`), or empty.
     pub mid: String,
+    /// The section's ICE username fragment, or empty.
     pub username_fragment: String,
+    /// The section's ICE password, or empty.
     pub password: String,
+    /// The section's candidates, each with the section's mid and index and the session's
+    /// username fragment.
     pub candidates: Vec<RTCIceCandidateInit>,
 }
 
+/// An ICE username fragment and password (RFC 8445 section 5.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IceCredentials {
+    /// The username fragment (`ice-ufrag`), or empty if there is none.
+    pub username_fragment: String,
+    /// The password (`ice-pwd`), or empty.
+    pub password: String,
+}
+
+/// Why a fragment can't be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ParseError {
+    /// An `a=mid:` line before any `m=` line.
+    UnexpectedMid,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ParseError::UnexpectedMid => f.write_str("unexpected mid"),
+        }
+    }
+}
+
+impl error::Error for ParseError {}
+
+impl TryFrom<&[u8]> for SdpFrag {
+    type Error = ParseError;
+
+    fn try_from(value: &[u8]) -> Result<Self, ParseError> {
+        let mut frag = SdpFrag::default();
+        frag.unmarshal(value)?;
+        Ok(frag)
+    }
+}
+
 impl SdpFrag {
-    pub fn unmarshal(&mut self, value: &[u8]) -> Result<(), &'static str> {
+    /// Adds what the fragment `value` holds (Galène's `Unmarshal`).
+    ///
+    /// Lines end in LF or CRLF, invalid UTF-8 is replaced, and lines other than `m=`, `a=mid`,
+    /// `a=ice-ufrag`, `a=ice-pwd` and `a=candidate` are skipped.
+    ///
+    /// # Errors
+    ///
+    /// [`ParseError::UnexpectedMid`] for an `a=mid:` line before any `m=` line; what came before
+    /// it is kept.
+    pub fn unmarshal(&mut self, value: &[u8]) -> Result<(), ParseError> {
         let value = String::from_utf8_lossy(value);
         let mut media: Option<MediaDescription> = None;
         // Like bufio.ScanLines: split at \n, drop a trailing \r.
-        for l in value.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)) {
+        for l in value.split('\n') {
+            let l = l.strip_suffix('\r').unwrap_or(l);
             if let Some(ufrag) = l.strip_prefix("a=ice-ufrag:") {
                 match &mut media {
-                    None => self.username_fragment = ufrag.to_owned(),
-                    Some(m) => m.username_fragment = ufrag.to_owned(),
+                    None => ufrag.clone_into(&mut self.username_fragment),
+                    Some(m) => ufrag.clone_into(&mut m.username_fragment),
                 }
             } else if let Some(pwd) = l.strip_prefix("a=ice-pwd:") {
                 match &mut media {
-                    None => self.password = pwd.to_owned(),
-                    Some(m) => m.password = pwd.to_owned(),
+                    None => pwd.clone_into(&mut self.password),
+                    Some(m) => pwd.clone_into(&mut m.password),
                 }
             } else if let Some(mline) = l.strip_prefix("m=") {
                 self.media_descriptions.extend(media.take());
@@ -47,9 +130,9 @@ impl SdpFrag {
                 });
             } else if let Some(mid) = l.strip_prefix("a=mid:") {
                 let Some(m) = &mut media else {
-                    return Err("unexpected mid");
+                    return Err(ParseError::UnexpectedMid);
                 };
-                m.mid = mid.to_owned();
+                mid.clone_into(&mut m.mid);
             } else if let Some(c) = l.strip_prefix("a=candidate:") {
                 let mut init = RTCIceCandidateInit {
                     candidate: c.to_owned(),
@@ -72,6 +155,9 @@ impl SdpFrag {
         Ok(())
     }
 
+    /// The fragment as text (Galène's `Marshal`), with CRLF line ends: the session's lines, then
+    /// each media section's.
+    #[must_use]
     pub fn marshal(&self) -> String {
         let mut w = String::new();
         let mut line = |l: String| {
@@ -103,43 +189,58 @@ impl SdpFrag {
         w
     }
 
-    /// The ICE ufrag and password of a fragment. See [`sdp_ufrag_pwd`].
-    pub fn ufrag_pwd(&self) -> (String, String) {
-        if !self.username_fragment.is_empty() {
-            return (self.username_fragment.clone(), self.password.clone());
-        }
-        for m in &self.media_descriptions {
-            if !m.username_fragment.is_empty() {
-                return (m.username_fragment.clone(), m.password.clone());
-            }
-        }
-        (String::new(), String::new())
+    /// The ICE ufrag and password of a fragment. See [`sdp_ice_credentials`].
+    #[must_use]
+    pub fn ice_credentials(&self) -> IceCredentials {
+        let first = [(&self.username_fragment, &self.password)]
+            .into_iter()
+            .chain(
+                self.media_descriptions
+                    .iter()
+                    .map(|m| (&m.username_fragment, &m.password)),
+            )
+            .find(|(ufrag, _)| !ufrag.is_empty());
+        first.map_or_else(IceCredentials::default, |(ufrag, pwd)| IceCredentials {
+            username_fragment: ufrag.clone(),
+            password: pwd.clone(),
+        })
     }
 
+    /// Every candidate: the session's, then each media section's in order.
+    #[must_use]
     pub fn all_candidates(&self) -> Vec<RTCIceCandidateInit> {
         let media = self.media_descriptions.iter().flat_map(|m| &m.candidates);
         self.candidates.iter().chain(media).cloned().collect()
     }
 }
 
+/// What a fragment's candidates do to those of a session description.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Candidates {
+    /// Join them: more candidates (trickle ICE).
+    Add,
+    /// Replace them: an ICE restart.
+    Replace,
+}
+
 fn patch(
-    ufrag: &str,
-    pwd: &str,
+    credentials: &IceCredentials,
     old: Vec<Attribute>,
     cs: &[RTCIceCandidateInit],
-    override_: bool,
+    candidates: Candidates,
 ) -> Vec<Attribute> {
+    let (ufrag, pwd) = (&credentials.username_fragment, &credentials.password);
     let mut attrs = vec![];
     for a in old {
         if a.key == "ice-ufrag" {
             if !ufrag.is_empty() {
-                attrs.push(Attribute::new("ice-ufrag".into(), Some(ufrag.into())));
+                attrs.push(Attribute::new("ice-ufrag".into(), Some(ufrag.clone())));
             }
         } else if a.key == "ice-pwd" {
             if !pwd.is_empty() {
-                attrs.push(Attribute::new("ice-pwd".into(), Some(pwd.into())));
+                attrs.push(Attribute::new("ice-pwd".into(), Some(pwd.clone())));
             }
-        } else if !override_ || a.key != "candidate" {
+        } else if candidates == Candidates::Add || a.key != "candidate" {
             attrs.push(a);
         }
     }
@@ -150,43 +251,55 @@ fn patch(
     attrs
 }
 
-/// The ICE ufrag and password of an SDP. In principle they are at the same place in the
-/// frag as in the SDP (RFC 8840 Section 9), but we only do bundle, and some implementations
-/// put them at random places, so we take the first pair we find.
-pub fn sdp_ufrag_pwd(s: &SessionDescription) -> (String, String) {
+/// The ICE ufrag and password of an SDP: the first pair found, at the session level or in a media
+/// section.
+///
+/// In principle they are at the same place in the frag as in the SDP (RFC 8840 Section 9), but
+/// we only do bundle, and some implementations put them at random places.
+#[must_use]
+pub fn sdp_ice_credentials(s: &SessionDescription) -> IceCredentials {
     let ufrag = s.attribute("ice-ufrag").cloned().unwrap_or_default();
     let pwd = s.attribute("ice-pwd").cloned().unwrap_or_default();
     if !ufrag.is_empty() {
-        return (ufrag, pwd);
+        return IceCredentials {
+            username_fragment: ufrag,
+            password: pwd,
+        };
     }
     for m in &s.media_descriptions {
         let ufrag = media_attribute(m, "ice-ufrag");
         if !ufrag.is_empty() {
-            return (ufrag, media_attribute(m, "ice-pwd"));
+            return IceCredentials {
+                username_fragment: ufrag,
+                password: media_attribute(m, "ice-pwd"),
+            };
         }
     }
-    (String::new(), String::new())
+    IceCredentials::default()
 }
 
-fn media_attribute(m: &rtc::sdp::MediaDescription, key: &str) -> String {
+fn media_attribute(m: &sdp::MediaDescription, key: &str) -> String {
     m.attribute(key).flatten().unwrap_or_default().to_owned()
 }
 
 /// Applies a fragment to a session description, adding candidates if the ufrag and
 /// password are unchanged, replacing them (an ICE restart) otherwise. The bool is true for
 /// a restart.
+#[must_use]
 pub fn patch_sdp(mut s: SessionDescription, f: &SdpFrag) -> (SessionDescription, bool) {
-    let (ufrag, pwd) = sdp_ufrag_pwd(&s);
-    let (ufrag1, pwd1) = f.ufrag_pwd();
-
-    let override_ = ufrag != ufrag1 || pwd != pwd1;
+    let credentials = f.ice_credentials();
+    let restart = sdp_ice_credentials(&s) != credentials;
+    let candidates = if restart {
+        Candidates::Replace
+    } else {
+        Candidates::Add
+    };
 
     s.attributes = patch(
-        &ufrag1,
-        &pwd1,
-        std::mem::take(&mut s.attributes),
+        &credentials,
+        mem::take(&mut s.attributes),
         &f.candidates,
-        override_,
+        candidates,
     );
     for (i, m) in s.media_descriptions.iter_mut().enumerate() {
         let cs = f
@@ -194,18 +307,12 @@ pub fn patch_sdp(mut s: SessionDescription, f: &SdpFrag) -> (SessionDescription,
             .get(i)
             .map(|mm| &mm.candidates[..])
             .unwrap_or_default();
-        m.attributes = patch(
-            &ufrag1,
-            &pwd1,
-            std::mem::take(&mut m.attributes),
-            cs,
-            override_,
-        );
+        m.attributes = patch(&credentials, mem::take(&mut m.attributes), cs, candidates);
     }
-    (s, override_)
+    (s, restart)
 }
 
-fn get_candidates(
+fn candidates_of(
     attrs: &[Attribute],
     mid: Option<&str>,
     index: Option<u16>,
@@ -225,10 +332,11 @@ fn get_candidates(
 }
 
 /// Extracts the ICE information from a session description.
+#[must_use]
 pub fn from_sdp(s: &SessionDescription) -> SdpFrag {
     let ufrag = s.attribute("ice-ufrag").cloned().unwrap_or_default();
     let mut f = SdpFrag {
-        candidates: get_candidates(&s.attributes, None, None, &ufrag),
+        candidates: candidates_of(&s.attributes, None, None, &ufrag),
         password: s.attribute("ice-pwd").cloned().unwrap_or_default(),
         username_fragment: ufrag,
         media_descriptions: vec![],
@@ -238,7 +346,7 @@ pub fn from_sdp(s: &SessionDescription) -> SdpFrag {
         let ufrag = media_attribute(m, "ice-ufrag");
         f.media_descriptions.push(MediaDescription {
             m_line: m.media_name.to_string(),
-            candidates: get_candidates(&m.attributes, Some(&mid), Some(index as u16), &ufrag),
+            candidates: candidates_of(&m.attributes, Some(&mid), Some(index as u16), &ufrag),
             mid,
             password: media_attribute(m, "ice-pwd"),
             username_fragment: ufrag,
@@ -249,4 +357,5 @@ pub fn from_sdp(s: &SessionDescription) -> SdpFrag {
 
 #[cfg(test)]
 #[path = "../../../tests/galene/sdpfrag/sdpfrag_test.rs"]
+#[expect(clippy::absolute_paths, reason = "Galène's test, kept as ported")]
 mod galene_sdpfrag_test;

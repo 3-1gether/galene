@@ -1,34 +1,47 @@
 //! Groups in memory (group/group.go): membership, locking, chat history, status.
 
+use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock};
 use std::time::{Instant, SystemTime};
+use std::{error, fmt};
 
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use tokio::sync::oneshot;
 
-use crate::config::{self, Creds, Desc};
+use crate::config::{self, ClientCredentials, Desc};
 use crate::media::{UpConn, UpTrack};
 use crate::protocol::Message;
 use crate::web::BaseUrl;
 
 /// Why joining failed; the client maps these to Galène's `joined`/`fail` messages.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum JoinError {
+    /// A username is needed, for a token that names none: `need-username`, with this text.
     NeedUsername(String),
+    /// The username is a user's of the group, which a token can't take: `duplicate-username`.
     DuplicateUsername(String),
+    /// Wrong credentials. The text says why, for the log: the client is told "not authorised".
     NotAuthorised(String),
+    /// The group doesn't exist, or the [`App`](crate::App) doesn't let clients join it.
     NotFound,
+    /// Refused for a reason the client is told as is: an illegal name, a locked, closed or full
+    /// group, too many connections.
     User(String),
+    /// The client broke the protocol, as with a duplicate client id: its session ends.
     Protocol(String),
+    /// The server failed, as on a group file it can't read: logged, and the client is told
+    /// "internal server error".
     Internal(String),
 }
 
-impl std::fmt::Display for JoinError {
+impl fmt::Display for JoinError {
     /// The message for the client, as Go's error text.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             JoinError::NotFound => f.write_str("group does not exist"),
             JoinError::NeedUsername(m)
@@ -41,18 +54,32 @@ impl std::fmt::Display for JoinError {
     }
 }
 
-impl std::error::Error for JoinError {}
+impl error::Error for JoinError {}
 
 /// Anything that can sit in a group: browsers, the disk recorder, WHIP publishers.
-pub trait Client: std::any::Any + Send + Sync + 'static {
+///
+/// A group calls these methods from any thread, and some of them (`id`, `username`,
+/// `permissions`, `init`, `joined`) with its lock held. So they return at once, and leave
+/// anything slow, or anything that takes a group's lock, to a task of the client's own, as a
+/// browser's session does.
+pub trait Client: Any + Send + Sync + 'static {
+    /// The client's id, unique in its group; a browser chooses its own in the handshake.
     fn id(&self) -> String;
+    /// The username its credentials granted, or empty.
     fn username(&self) -> String;
+    /// The permissions its credentials granted in its group (`op`, `present`, `record`, ...).
     fn permissions(&self) -> Vec<String>;
+    /// What the client says about itself (`setdata`), shown to the group's members.
     fn data(&self) -> Map<String, Value>;
+    /// Where it connects from, which an operator may ask for (the `identify` user action);
+    /// `None` by default.
     fn addr(&self) -> Option<SocketAddr> {
         None
     }
+    /// Takes the username and permissions its credentials granted, as it joins a group.
     fn init(&self, username: String, permissions: Vec<String>);
+    /// Tells the client that the member `id` of `group` was added, changed or deleted (`kind`),
+    /// with its username, permissions and data: Galène's `user` message.
     fn push_client(
         &self,
         group: &str,
@@ -62,6 +89,8 @@ pub trait Client: std::any::Any + Send + Sync + 'static {
         permissions: &[String],
         data: &Map<String, Value>,
     );
+    /// Offers the client the stream `id`, published in `g` as `up` with these `tracks`, or
+    /// withdraws it if `up` is `None`. `replace` is the id of a stream this one replaces, or empty.
     fn push_conn(
         &self,
         g: &Arc<Group>,
@@ -70,32 +99,52 @@ pub trait Client: std::any::Any + Send + Sync + 'static {
         tracks: Vec<Arc<UpTrack>>,
         replace: &str,
     );
+    /// Asks the client to offer `target` what it publishes in `g` ([`Client::push_conn`]): the
+    /// stream `id`, or all of them if `id` is empty.
     fn request_conns(&self, target: Arc<dyn Client>, g: &Arc<Group>, id: &str);
+    /// Tells the client that it joined `group`, that the group or its permissions changed, or
+    /// that it left (`kind`: `join`, `change` or `leave`): Galène's `joined` message.
     fn joined(&self, group: &str, kind: &str);
+    /// Puts the client out of its group, telling it `message`. `id` and `username` are those of
+    /// whoever kicked it: empty and `None` for the server.
     fn kick(&self, id: &str, username: Option<&str>, message: &str);
-    fn warn(&self, _oponly: bool, _message: &str) {}
+    /// Shows the user a warning.
+    fn warn(&self, _message: &str) {}
     /// Delivers a chat or user message; false if this client doesn't chat.
     fn send(&self, _m: &Message) -> bool {
         false
     }
-    /// The disk recorder, so "record" can find it.
+    /// Whether this is the recorder, which the `record` and `unrecord` group actions look for.
     fn is_recorder(&self) -> bool {
         false
     }
+    /// Stops what the client does in its group: the recorder stops recording, a WHIP session
+    /// ends. Nothing by default.
     fn close(&self) {}
     /// Connection statistics for /galene-api/v0/.stats, if this client has any.
-    fn stats(&self) -> Option<tokio::sync::oneshot::Receiver<serde_json::Value>> {
+    fn stats(&self) -> Option<oneshot::Receiver<serde_json::Value>> {
         None
     }
 }
 
 #[derive(Clone, Serialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "an app builds entries to add to a group's history, as Galène's test does"
+)]
+/// A message of a group's chat history, sent again to each client that joins.
 pub struct ChatEntry {
+    /// The message's id, which `clearchat` may name: the sender's, or one the server made.
     pub id: String,
+    /// The client id of its sender.
     pub source: String,
+    /// Its sender's username, if any.
     pub user: Option<String>,
+    /// When the server received it.
     pub time: SystemTime,
+    /// Its kind: empty for a plain message, `me` for an action, `caption` for a caption.
     pub kind: String,
+    /// Its content, a string for a plain message.
     pub value: Option<Value>,
 }
 
@@ -118,7 +167,7 @@ fn entry_size(e: &ChatEntry) -> usize {
                     .iter()
                     .map(|(k, v)| 2 * size_of::<Value>() + k.len() + value_size(v))
                     .sum(),
-                _ => 0,
+                Value::Null | Value::Bool(_) | Value::Number(_) => 0,
             }
     }
     let text = [&e.id, &e.source, &e.kind]
@@ -129,7 +178,31 @@ fn entry_size(e: &ChatEntry) -> usize {
     size_of::<ChatEntry>() + text + e.value.as_ref().map_or(0, value_size)
 }
 
+/// A group in memory (Galène's `group.Group`): its description, members, lock, chat history and
+/// data.
+///
+/// Groups are made by [`add`] and [`add_client`], kept in a registry by name, and shared as
+/// `Arc<Group>`. Its methods hold its lock only briefly, and tell the members of a change once
+/// they have released it.
+///
+/// # Examples
+///
+/// ```
+/// use galene::group::{self, StatusFor};
+///
+/// let dir = tempfile::tempdir()?;
+/// let file = r#"{"public": true, "displayName": "Lobby"}"#;
+/// std::fs::write(dir.path().join("lobby.json"), file)?;
+/// galene::config::init(dir.path(), dir.path());
+/// let g = group::add("lobby", None)?;
+/// let status = g.status(StatusFor::Anyone, None);
+/// assert_eq!(status["displayName"], "Lobby");
+/// assert_eq!(status["clientCount"], 0);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub struct Group {
+    /// The group's name: the path of its file under the groups directory, without `.json`, or
+    /// an auto-subgroup's (`parent/child`).
     pub name: String,
     inner: Mutex<Inner>,
 }
@@ -160,10 +233,13 @@ impl Group {
         }
     }
 
+    /// The group's description, as last read from its file.
     pub fn description(&self) -> Arc<Desc> {
         self.inner.lock().description.clone()
     }
 
+    /// The lock's message if the group is locked (an empty one for the default message), or
+    /// `None`.
     pub fn locked(&self) -> Option<String> {
         self.inner.lock().locked.clone()
     }
@@ -181,10 +257,12 @@ impl Group {
         }
     }
 
+    /// The group's data (the `setdata` group action), sent to its members in `joined` messages.
     pub fn data(&self) -> Map<String, Value> {
         self.inner.lock().data.clone()
     }
 
+    /// Merges `d` into the group's data, a `null` value removing its key, and tells the members.
     pub fn update_data(&self, d: Map<String, Value>) {
         let clients = {
             let mut inner = self.inner.lock();
@@ -202,11 +280,13 @@ impl Group {
         }
     }
 
+    /// The number of members, the recorder and WHIP sessions included.
     pub fn client_count(&self) -> usize {
         self.inner.lock().clients.len()
     }
 
-    pub fn get_clients(&self, except: Option<&str>) -> Vec<Arc<dyn Client>> {
+    /// The group's clients, but the one whose id is `except`.
+    pub fn clients(&self, except: Option<&str>) -> Vec<Arc<dyn Client>> {
         let inner = self.inner.lock();
         inner
             .clients
@@ -216,7 +296,8 @@ impl Group {
             .collect()
     }
 
-    pub fn get_client(&self, id: &str) -> Option<Arc<dyn Client>> {
+    /// The member whose id is `id`.
+    pub fn client(&self, id: &str) -> Option<Arc<dyn Client>> {
         self.inner
             .lock()
             .clients
@@ -225,6 +306,8 @@ impl Group {
             .cloned()
     }
 
+    /// Whether the group's description has an entry for the user `username`; the wildcard user
+    /// doesn't count.
     pub fn user_exists(&self, username: &str) -> bool {
         config::user_exists(&self.description(), username)
     }
@@ -236,6 +319,8 @@ impl Group {
             && inner.timestamp.elapsed() > inner.description.max_history_age()
     }
 
+    /// Removes chat messages: all of them if `id` and `user_id` are both empty, else those sent by
+    /// the client `user_id`, and of those only the message `id` unless it is empty.
     pub fn clear_chat_history(&self, id: &str, user_id: &str) {
         let mut inner = self.inner.lock();
         if id.is_empty() && user_id.is_empty() {
@@ -247,6 +332,8 @@ impl Group {
         }
     }
 
+    /// Adds a message to the chat history, which keeps the last fifty, and no more than 64 KiB
+    /// of them as they take memory; a message bigger than that isn't kept.
     pub fn add_to_chat_history(&self, entry: ChatEntry) {
         // One too big to keep doesn't push out the others either.
         if entry_size(&entry) > MAX_CHAT_HISTORY_BYTES {
@@ -260,6 +347,8 @@ impl Group {
         }
     }
 
+    /// The chat history, oldest first, once the messages older than the description's
+    /// `max-history-age` are dropped.
     pub fn chat_history(&self) -> Vec<ChatEntry> {
         let mut inner = self.inner.lock();
         let age = inner.description.max_history_age();
@@ -316,16 +405,19 @@ impl Group {
         Value::Object(s)
     }
 
-    /// Warns every operator (WallOps in Go).
+    /// Warns every operator (`WallOps` in Go).
     pub fn wall_ops(&self, message: &str) {
-        for c in self.get_clients(None) {
-            c.warn(true, message);
+        for c in self.clients(None) {
+            if c.permissions().iter().any(|p| p == "op") {
+                c.warn(message);
+            }
         }
     }
 }
 
 /// Whom a group's status is for (`authentified` in Go).
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StatusFor {
     /// Anyone who asks: what a public group shows.
     Anyone,
@@ -334,6 +426,7 @@ pub enum StatusFor {
 }
 
 /// Group names: no leading/trailing slash, no "." or ".." components, no backslash.
+#[must_use]
 pub fn valid_group_name(name: &str) -> bool {
     !name.is_empty()
         && !name.contains('\\')
@@ -343,7 +436,17 @@ pub fn valid_group_name(name: &str) -> bool {
             .all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
-/// Finds or creates the group, refreshing its description from disk (Add in Go).
+/// Finds or makes the group `name` (Galène's `Add`), with `desc` as its description, or the one
+/// on disk if `desc` is `None`.
+///
+/// A group in memory whose description changed gets the new one, and its members are told. If
+/// the group has no operator left, its description's `autolock` and `autokick` apply.
+///
+/// # Errors
+///
+/// [`JoinError::User`] for an illegal name. Without `desc`, those of [`config::read_description`]
+/// (a group in memory without members is then forgotten): [`JoinError::NotFound`] and
+/// [`JoinError::Internal`].
 pub fn add(name: &str, desc: Option<Arc<Desc>>) -> Result<Arc<Group>, JoinError> {
     if !valid_group_name(name) {
         return Err(JoinError::User("illegal group name".into()));
@@ -355,7 +458,7 @@ pub fn add(name: &str, desc: Option<Arc<Desc>>) -> Result<Arc<Group>, JoinError>
             None => {
                 let desc = match &desc {
                     Some(d) => d.clone(),
-                    None => config::read_desc(name)?,
+                    None => config::read_description(name)?,
                 };
                 let g = Arc::new(Group::new(name, desc));
                 groups.insert(name.to_owned(), g.clone());
@@ -369,8 +472,8 @@ pub fn add(name: &str, desc: Option<Arc<Desc>>) -> Result<Arc<Group>, JoinError>
                 inner.description = d;
                 notify = true;
             }
-        } else if !config::desc_unchanged(name, &inner.description) {
-            match config::read_desc(name) {
+        } else if !config::description_unchanged(name, &inner.description) {
+            match config::read_description(name) {
                 Ok(d) => {
                     inner.description = d;
                     notify = true;
@@ -399,13 +502,21 @@ pub fn add(name: &str, desc: Option<Arc<Desc>>) -> Result<Arc<Group>, JoinError>
     Ok(g)
 }
 
+/// The group `name`, if it is in memory.
 pub fn get(name: &str) -> Option<Arc<Group>> {
     GROUPS.lock().get(name).cloned()
 }
 
-/// The group as `add` gives it, except that one not running yet isn't kept: for requests that
-/// only look at it (its page or status, WHIP's OPTIONS). Go adds it, so that anyone could fill
-/// the server's memory with a group (and a copy of its description) per name they try.
+/// The group `name` as [`add`] gives it, except that one not in memory yet isn't kept.
+///
+/// For requests that only look at a group: its page or status, WHIP's `OPTIONS`. Go adds it,
+/// so that anyone could fill the server's memory with a group (and a copy of its description)
+/// per name they try.
+///
+/// # Errors
+///
+/// As [`add`]: [`JoinError::User`] for an illegal name, [`JoinError::NotFound`] if no file
+/// describes the group, [`JoinError::Internal`] if it can't be read.
 pub fn peek(name: &str) -> Result<Arc<Group>, JoinError> {
     if get(name).is_some() {
         return add(name, None);
@@ -413,13 +524,22 @@ pub fn peek(name: &str) -> Result<Arc<Group>, JoinError> {
     if !valid_group_name(name) {
         return Err(JoinError::User("illegal group name".into()));
     }
-    Ok(Arc::new(Group::new(name, config::read_desc(name)?)))
+    Ok(Arc::new(Group::new(name, config::read_description(name)?)))
 }
 
-pub fn get_names() -> Vec<String> {
+/// The names of the groups in memory.
+pub fn names() -> Vec<String> {
     GROUPS.lock().keys().cloned().collect()
 }
 
+/// The names of the groups in memory; see [`names`].
+#[deprecated(since = "0.4.0", note = "use `names`")]
+#[must_use]
+pub fn get_names() -> Vec<String> {
+    names()
+}
+
+/// The groups in memory, in no order.
 pub fn all() -> Vec<Arc<Group>> {
     GROUPS.lock().values().cloned().collect()
 }
@@ -435,12 +555,27 @@ fn delete(name: &str) -> bool {
     empty
 }
 
-/// Authorises `c` and adds it to the group (AddClient in Go). A group this created for a client it
-/// then refused isn't kept: else every failed join would leave one behind.
+/// Authorises `c` and adds it to the group `name` (`AddClient` in Go), making the group if needed.
+///
+/// `creds` are the client's credentials, checked against the group's description; `None` for the
+/// server's own clients, such as the recorder, which join as they are. A group this made for a
+/// client it then refused isn't kept: else every failed join would leave one behind. Once in,
+/// `c` is told it joined, and it and the other members are told of each other. Hashing a
+/// password blocks the thread for a while: async code calls this off its runtime's threads.
+///
+/// # Errors
+///
+/// [`JoinError::NotFound`] if the group doesn't exist or the [`App`](crate::App) doesn't let
+/// clients join it; those of [`config::authenticate`] for credentials it refuses;
+/// [`JoinError::User`] for an illegal name, or a group that refuses `c`: locked, not open yet,
+/// closed, without an operator when its description asks for one (`autokick`), full
+/// (`max-clients`), or with too many of the user's clients (`max-clients-per-user`), which only
+/// operators may pass; [`JoinError::Protocol`] if a member already has `c`'s id; and
+/// [`JoinError::Internal`] if the group's file can't be read or `c`'s id is empty.
 pub fn add_client(
     name: &str,
     c: Arc<dyn Client>,
-    creds: Option<Creds>,
+    creds: Option<ClientCredentials>,
 ) -> Result<Arc<Group>, JoinError> {
     // Not for clients (the recorder has no credentials): as a group that isn't there, which tells nothing.
     if creds.is_some() && !(crate::app().joinable)(name) {
@@ -458,7 +593,11 @@ pub fn add_client(
 /// Joins held to `max-clients-per-user` go one at a time, so that a count across groups holds.
 static PER_USER_JOINS: Mutex<()> = Mutex::new(());
 
-fn join(g: Arc<Group>, c: Arc<dyn Client>, creds: Option<Creds>) -> Result<Arc<Group>, JoinError> {
+fn join(
+    g: Arc<Group>,
+    c: Arc<dyn Client>,
+    creds: Option<ClientCredentials>,
+) -> Result<Arc<Group>, JoinError> {
     // A user's clients count in all the groups of a description file: a group and its
     // auto-subgroups, which its users may open as they like.
     let desc = g.description();
@@ -476,9 +615,9 @@ fn join(g: Arc<Group>, c: Arc<dyn Client>, creds: Option<Creds>) -> Result<Arc<G
     let (me, others) = {
         let mut inner = g.inner.lock();
         if let Some(creds) = creds {
-            let (username, perms) = config::get_permission(&inner.description, &g.name, &creds)?;
-            c.init(username, perms.clone());
-            let op = perms.iter().any(|p| p == "op");
+            let grant = config::authenticate(&inner.description, &g.name, &creds)?;
+            let op = grant.permissions.iter().any(|p| p == "op");
+            c.init(grant.username, grant.permissions);
             if !op {
                 if let Some(m) = &inner.locked {
                     return Err(JoinError::User(if m.is_empty() {
@@ -524,7 +663,7 @@ fn join(g: Arc<Group>, c: Arc<dyn Client>, creds: Option<Creds>) -> Result<Arc<G
                         .filter(|cc| cc.username() == username)
                         .count()
                 };
-                // Copied first, as get_clients does: another group's lock isn't held while counting.
+                // Copied first, as clients() does: another group's lock isn't held while counting.
                 let elsewhere = || {
                     family
                         .iter()
@@ -570,7 +709,8 @@ fn join(g: Arc<Group>, c: Arc<dyn Client>, creds: Option<Creds>) -> Result<Arc<G
     Ok(g)
 }
 
-pub fn del_client(g: &Arc<Group>, c: &dyn Client) {
+/// Takes `c` out of the group (`DelClient` in Go).
+pub fn delete_client(g: &Arc<Group>, c: &dyn Client) {
     let id = c.id();
     let clients = {
         let mut inner = g.inner.lock();
@@ -624,9 +764,13 @@ fn kick_all(clients: Vec<Arc<dyn Client>>) {
     }
 }
 
+/// A subgroup in memory, as the `subgroups` group action lists it.
 #[derive(Serialize)]
+#[non_exhaustive]
 pub struct SubGroup {
+    /// Its full name, `parent/child`.
     pub name: String,
+    /// Its number of members; omitted from the JSON when zero.
     #[serde(rename = "clientCount", skip_serializing_if = "is_zero")]
     pub client_count: usize,
 }
@@ -635,6 +779,8 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+/// The groups in memory below `parent` (whose names start with `parent/`), at any depth.
+#[must_use]
 pub fn subgroups(parent: &str) -> Vec<SubGroup> {
     let prefix = format!("{parent}/");
     all()
@@ -648,6 +794,7 @@ pub fn subgroups(parent: &str) -> Vec<SubGroup> {
 }
 
 /// Public groups for the landing page, sorted by name.
+#[must_use]
 pub fn public(base: Option<&BaseUrl>) -> Vec<Value> {
     let mut gs: Vec<_> = all()
         .into_iter()
@@ -677,7 +824,7 @@ pub fn update() {
 pub fn shutdown(message: &str) {
     for g in all() {
         g.set_locked(Some(message));
-        for c in g.get_clients(None) {
+        for c in g.clients(None) {
             c.kick("", None, message);
         }
     }
@@ -686,6 +833,7 @@ pub fn shutdown(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, thread};
 
     #[test]
     fn join_errors_read_as_go_sends_them() {
@@ -761,16 +909,16 @@ mod tests {
             "v": {"password": "pw", "permissions": "present"}, "o": {"password": "pw", "permissions": "op"}},
             "wildcard-user": {"password": {"type": "wildcard"}, "permissions": "present"}"#;
         let desc = |more: &str| format!(r#"{{"max-clients-per-user": 2, {more}{users}}}"#);
-        std::fs::write(
+        fs::write(
             groups.path().join("rooms.json"),
             desc(r#""auto-subgroups": true, "#),
         )
         .unwrap();
-        std::fs::write(groups.path().join("other.json"), desc("")).unwrap();
-        crate::config::init(groups.path(), data.path());
+        fs::write(groups.path().join("other.json"), desc("")).unwrap();
+        config::init(groups.path(), data.path());
         let join = |group: &str, id: &str, username: &str| {
             let c: Arc<dyn Client> = Arc::new(Named(id.into(), Mutex::default()));
-            let creds = Creds {
+            let creds = ClientCredentials {
                 username: Some(username.into()),
                 password: "pw".into(),
                 ..Default::default()
@@ -801,13 +949,13 @@ mod tests {
             joined.push(join("rooms/c", id, username).unwrap());
         }
         // One that leaves makes room.
-        del_client(&u1.0, &*u1.1);
+        delete_client(&u1.0, &*u1.1);
         joined.push(join("rooms/c", "c12", "u").unwrap());
         // A panic while holding another group's lock, and the joins' own, stops no other join, nor
         // the refresh or removal of that group.
         let p = add("rooms/p", None).unwrap();
         let q = p.clone();
-        let _ = std::thread::spawn(move || {
+        let _ = thread::spawn(move || {
             let _locks = (p.inner.lock(), PER_USER_JOINS.lock());
             panic!("holding both locks, as a bug would");
         })
@@ -816,7 +964,7 @@ mod tests {
         assert!(refused(join("rooms/c", "c14", "v")));
         assert!(add("rooms/p", None).is_ok() && !q.may_expire() && delete("rooms/p"));
         for (g, c) in &joined {
-            del_client(g, &**c);
+            delete_client(g, &**c);
         }
         assert!(joined.iter().all(|(g, _)| g.client_count() == 0));
     }
@@ -842,7 +990,9 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         // The last fifty, as in Go...
-        (0..60).for_each(|i| say(json!(i.to_string())));
+        for i in 0..60 {
+            say(json!(i.to_string()));
+        }
         assert_eq!(
             said(),
             (10..60).map(|i| json!(i.to_string())).collect::<Vec<_>>()
@@ -862,7 +1012,7 @@ mod tests {
     }
 }
 
-/// The ported group_test locks GROUPS as Go's does a mutex, through std's API:
+/// The ported `group_test` locks GROUPS as Go's does a mutex, through std's API:
 /// `GROUPS.lock().unwrap()`.
 #[cfg(test)]
 trait Unwrap {
@@ -878,4 +1028,9 @@ impl<T> Unwrap for parking_lot::MutexGuard<'_, T> {
 
 #[cfg(test)]
 #[path = "../../../tests/galene/group/group_test.rs"]
+#[expect(clippy::absolute_paths, reason = "Galène's test, kept as ported")]
+#[expect(
+    deprecated,
+    reason = "Galène's test calls get_permission, as Go's GetPermission"
+)]
 mod galene_group_test;

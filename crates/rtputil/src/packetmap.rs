@@ -4,12 +4,27 @@
 //! the remaining packets are renumbered so the receiver sees a contiguous
 //! stream; [`Map::reverse`] maps the receiver's NACKs back to the
 //! original sequence numbers.
+//!
+//! # Examples
+//!
+//! ```
+//! use galene_rtputil::packetmap::Map;
+//!
+//! let map = Map::default();
+//! assert_eq!(map.map(10, 0), Some((10, 0)));
+//! // 11 isn't forwarded: the next packet takes its number.
+//! assert!(map.drop_packet(11, 0));
+//! assert_eq!(map.map(12, 0), Some((11, 0)));
+//! assert_eq!(map.reverse(11), Some((12, 0)), "a NACK for 11 asks for 12");
+//! ```
 
 use std::cmp::Ordering::{Greater, Less};
 
 use parking_lot::Mutex;
 
-use crate::{compare, lock};
+use crate::seqno;
+#[cfg(test)]
+use crate::testing::lock; // Galène's test calls it bare
 
 const MAX_ENTRIES: usize = 128;
 
@@ -46,33 +61,35 @@ impl Map {
     /// seqno and the picture-id delta to apply, or `None` if the packet
     /// cannot be mapped and must not be forwarded.
     pub fn map(&self, seqno: u16, pid: u16) -> Option<(u16, u16)> {
-        lock(&self.inner).map(seqno, pid)
+        self.inner.lock().map(seqno, pid)
     }
 
     /// Maps a target seqno back to the original seqno.  Returns the
     /// original seqno and the picture-id delta to apply in reverse.
     pub fn reverse(&self, seqno: u16) -> Option<(u16, u16)> {
-        lock(&self.inner).reverse(seqno)
+        self.inner.lock().reverse(seqno)
     }
 
     /// Attempts to record a dropped packet.  Returns true if the packet is
     /// safe to drop; if false, the packet must be mapped and forwarded.
     pub fn drop_packet(&self, seqno: u16, pid: u16) -> bool {
-        lock(&self.inner).drop_packet(seqno, pid)
+        self.inner.lock().drop_packet(seqno, pid)
     }
 }
 
 impl Inner {
     fn map(&mut self, seqno: u16, pid: u16) -> Option<(u16, u16)> {
         if self.delta == 0 && self.entries.is_empty() {
-            if compare(self.next, seqno) != Greater || self.next.wrapping_sub(seqno) > 8 * 1024 {
+            if seqno::compare(self.next, seqno) != Greater
+                || self.next.wrapping_sub(seqno) > 8 * 1024
+            {
                 self.next = seqno.wrapping_add(1);
                 self.next_pid = pid;
             }
             return Some((seqno, 0));
         }
 
-        if compare(self.next, seqno) != Greater {
+        if seqno::compare(self.next, seqno) != Greater {
             if seqno.wrapping_sub(self.next) > 8 * 1024 {
                 self.reset(seqno, pid);
                 return Some((seqno, 0));
@@ -118,7 +135,7 @@ impl Inner {
         // targets don't overlap.
         if d < 8192 {
             let ff = last.first.wrapping_add(last.count).wrapping_add(d);
-            if compare(ff, seqno) == Less {
+            if seqno::compare(ff, seqno) == Less {
                 f = ff;
             }
         }
@@ -148,8 +165,8 @@ impl Inner {
         for k in 0..n {
             let e = self.entries[(last + n - k) % n];
             let f = target(&e);
-            if compare(seqno, f) != Less {
-                return (compare(seqno, f.wrapping_add(e.count)) == Less).then_some(e);
+            if seqno::compare(seqno, f) != Less {
+                return (seqno::compare(seqno, f.wrapping_add(e.count)) == Less).then_some(e);
             }
         }
         None

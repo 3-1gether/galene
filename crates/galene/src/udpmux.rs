@@ -1,4 +1,4 @@
-//! Single-port UDP mode (`-udp-range 8443`, Galène's UDPMux).
+//! Single-port UDP mode (`-udp-range 8443`, Galène's `UDPMux`).
 //!
 //! webrtc-rs binds one socket per connection and keys its candidates on that socket's
 //! port, so the mux sits in front: each connection listens on a private loopback port (so
@@ -11,12 +11,17 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use std::{io, str};
 
 use parking_lot::Mutex;
+use rtc::shared::ifaces;
 use tokio::net::UdpSocket;
+use tokio::time;
 
 const IDLE: Duration = Duration::from_secs(60);
 
+/// The shared UDP socket of single-port mode, and the routes from it to the connections'
+/// private ports.
 pub struct UdpMux {
     socket: Arc<UdpSocket>,
     port: u16,
@@ -30,15 +35,25 @@ pub struct UdpMux {
 
 static MUX: OnceLock<Arc<UdpMux>> = OnceLock::new();
 
+/// The mux, once [`start`] has made it; `None` if single-port mode is off.
 pub fn get() -> Option<&'static Arc<UdpMux>> {
     MUX.get()
 }
 
-pub async fn start(port: u16) -> std::io::Result<()> {
+/// Starts single-port mode on UDP `port`, all addresses, IPv4 and IPv6.
+///
+/// Host candidates will carry the host's interface addresses, read now (but loopback and
+/// link-local ones), or 127.0.0.1 if it has none. Only the first call makes the mux that
+/// [`get`] returns.
+///
+/// # Errors
+///
+/// If the port can't be bound.
+pub async fn start(port: u16) -> io::Result<()> {
     // [::] is dual-stack on Linux: IPv4 peers show up as ::ffff:a.b.c.d.
     let socket = Arc::new(UdpSocket::bind(("::", port)).await?);
     // shortcut: interfaces are read once at startup; restart after an address change.
-    let mut ips: Vec<IpAddr> = rtc::shared::ifaces::ifaces()
+    let mut ips: Vec<IpAddr> = ifaces::ifaces()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|i| i.addr.map(|a| a.ip()))
@@ -78,15 +93,16 @@ fn stun_local_ufrag(b: &[u8]) -> Option<&str> {
         let len = usize::from(u16::from_be_bytes([b[i + 2], b[i + 3]]));
         let value = b.get(i + 4..i + 4 + len)?;
         if typ == 0x0006 {
-            return std::str::from_utf8(value).ok()?.split(':').next();
+            return str::from_utf8(value).ok()?.split(':').next();
         }
         i += 4 + len.div_ceil(4) * 4;
     }
     None
 }
 
-/// The ICE ufrag of an SDP.
-pub fn sdp_ufrag(sdp: &str) -> Option<&str> {
+/// The ICE username fragment (`a=ice-ufrag`) of an SDP.
+#[must_use]
+pub fn sdp_username_fragment(sdp: &str) -> Option<&str> {
     sdp.lines()
         .find_map(|l| l.trim_end().strip_prefix("a=ice-ufrag:"))
 }
@@ -121,7 +137,7 @@ impl UdpMux {
         let p = proxy.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
-            while let Ok(Ok(n)) = tokio::time::timeout(IDLE, p.recv(&mut buf)).await {
+            while let Ok(Ok(n)) = time::timeout(IDLE, p.recv(&mut buf)).await {
                 let _ = me.socket.send_to(&buf[..n], from).await;
             }
             me.peers.lock().remove(&from);
@@ -134,6 +150,7 @@ impl UdpMux {
         self.ufrags.lock().insert(ufrag.to_owned(), port);
     }
 
+    /// Forgets the routes to the connection on `port`, once it is closed.
     pub fn unregister(&self, port: u16) {
         self.ufrags.lock().retain(|_, p| *p != port);
     }
@@ -154,7 +171,7 @@ impl UdpMux {
             .iter()
             .enumerate()
             .map(|(i, ip)| {
-                let mut g: Vec<String> = f.iter().map(|x| x.to_string()).collect();
+                let mut g: Vec<String> = f.iter().map(ToString::to_string).collect();
                 g[0] = format!("{}{i}", f[0]);
                 g[4] = ip.to_string();
                 g[5] = self.port.to_string();
@@ -186,13 +203,14 @@ impl UdpMux {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net;
 
     #[tokio::test]
     async fn routes_by_ufrag_and_rewrites_candidates() {
         // A fake "connection" on a private loopback port, and the mux on another.
         let pc = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let pc_port = pc.local_addr().unwrap().port();
-        let shared = std::net::UdpSocket::bind("[::]:0").unwrap();
+        let shared = net::UdpSocket::bind("[::]:0").unwrap();
         let mux_port = shared.local_addr().unwrap().port();
         drop(shared);
         start(mux_port).await.unwrap();
@@ -225,13 +243,13 @@ mod tests {
             .await
             .unwrap();
         let mut buf = [0u8; 64];
-        let (n, proxy) = tokio::time::timeout(Duration::from_secs(2), pc.recv_from(&mut buf))
+        let (n, proxy) = time::timeout(Duration::from_secs(2), pc.recv_from(&mut buf))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(&buf[..n], &stun[..]);
         pc.send_to(b"reply", proxy).await.unwrap();
-        let (n, from) = tokio::time::timeout(Duration::from_secs(2), remote.recv_from(&mut buf))
+        let (n, from) = time::timeout(Duration::from_secs(2), remote.recv_from(&mut buf))
             .await
             .unwrap()
             .unwrap();
@@ -239,7 +257,7 @@ mod tests {
         assert_eq!(from.port(), mux_port);
 
         let sdp = format!("v=0\r\na=ice-ufrag:srv\r\na={cand}\r\n");
-        assert_eq!(sdp_ufrag(&sdp), Some("srv"));
+        assert_eq!(sdp_username_fragment(&sdp), Some("srv"));
         assert_eq!(
             mux.rewrite_sdp(&sdp, pc_port)
                 .matches(&format!(" {mux_port} typ host\r\n"))

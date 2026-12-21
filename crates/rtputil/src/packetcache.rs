@@ -1,13 +1,38 @@
-//! Packet cache (Galène `packetcache`): a ring of recently received
-//! packets used to answer NACKs and to replay the last keyframe, plus the
-//! loss bitmap and receiver statistics needed for NACKs and receiver
-//! reports.
+//! Packet cache (Galène's `packetcache`).
+//!
+//! A ring of recently received packets used to answer NACKs and to replay
+//! the last keyframe, plus the loss bitmap and receiver statistics needed
+//! for NACKs and receiver reports.
+//!
+//! # Examples
+//!
+//! ```
+//! use galene_rtputil::packetcache::{BUF_SIZE, Cache};
+//!
+//! let cache = Cache::new(64).ok_or("capacity out of range")?;
+//! cache.store(100, true, b"keyframe");
+//! cache.store(102, false, b"delta"); // 101 was lost
+//! cache.store(103, false, b"delta");
+//!
+//! // A NACK for what is missing before 104: 101, and none of the 16 after it.
+//! assert_eq!(cache.bitmap_get(104), Some((101, 0)));
+//!
+//! // A subscriber's NACK for 100 is answered from the cache.
+//! let mut buf = [0; BUF_SIZE];
+//! let n = cache.get(100, &mut buf);
+//! assert_eq!(&buf[..usize::from(n)], b"keyframe");
+//! assert_eq!(cache.keyframe(), Some(100));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
-use std::cmp::Ordering::{Greater, Less};
+use std::cmp::Ordering::{Equal, Greater, Less};
+use std::iter;
 
 use parking_lot::Mutex;
 
-use crate::{compare, lock};
+use crate::seqno;
+#[cfg(test)]
+use crate::testing::lock; // Galène's test calls it bare
 
 /// The maximum size of packets stored in the cache.  Chosen to be a
 /// multiple of 8.
@@ -62,8 +87,9 @@ struct Inner {
     entries: Vec<Entry>,
 }
 
-/// Receiver statistics, as returned by [`Cache::get_stats`].
+/// Receiver statistics, as returned by [`Cache::stats`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct Stats {
     /// Packets received since the last reset.
     pub received: u32,
@@ -83,7 +109,7 @@ fn valid_capacity(capacity: usize) -> bool {
 
 /// Returns true if `seqno` is unreasonably far in the past.
 fn seqno_invalid(seqno: u16, reference: u16) -> bool {
-    compare(reference, seqno) != Less && reference.wrapping_sub(seqno) > 0x100
+    seqno::compare(reference, seqno) != Less && reference.wrapping_sub(seqno) > 0x100
 }
 
 impl Bitmap {
@@ -98,7 +124,7 @@ impl Bitmap {
             return;
         }
 
-        if compare(self.first, seqno) == Greater {
+        if seqno::compare(self.first, seqno) == Greater {
             return;
         }
 
@@ -121,7 +147,7 @@ impl Bitmap {
     /// Shifts up to 17 bits out of the bitmap; see [`Cache::bitmap_get`].
     fn get(&mut self, next: u16) -> Option<(u16, u16)> {
         let mut first = self.first;
-        if compare(first, next) != Less {
+        if seqno::compare(first, next) != Less {
             return None;
         }
         let count = next.wrapping_sub(first).min(17);
@@ -146,6 +172,7 @@ impl Bitmap {
 impl Cache {
     /// Creates a cache with the given capacity in packets.  Returns `None`
     /// unless `1 <= capacity <= 65535`.
+    #[must_use]
     pub fn new(capacity: usize) -> Option<Cache> {
         valid_capacity(capacity).then(|| Cache {
             inner: Mutex::new(Inner {
@@ -170,15 +197,19 @@ impl Cache {
     /// and a bitmap of further missing packets after it, in the format of
     /// an RTCP NACK pair.
     pub fn bitmap_get(&self, next: u16) -> Option<(u16, u16)> {
-        lock(&self.inner).bitmap.get(next)
+        self.inner.lock().bitmap.get(next)
     }
 
     /// Stores a packet in the cache.  `keyframe` says whether the packet
     /// starts a keyframe.  Packets longer than [`BUF_SIZE`] are truncated.
     /// Returns the first seqno in the loss bitmap and the index at which
     /// the packet was stored (for [`Cache::get_at`]).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "Galène's signature: the ported tests call it with keyframe"
+    )]
     pub fn store(&self, seqno: u16, keyframe: bool, buf: &[u8]) -> (u16, u16) {
-        let c = &mut *lock(&self.inner);
+        let c = &mut *self.inner.lock();
 
         if !c.last_valid || seqno_invalid(seqno, c.last) {
             c.last = seqno;
@@ -186,7 +217,7 @@ impl Cache {
             c.expected = c.expected.wrapping_add(1);
             c.received = c.received.wrapping_add(1);
         } else {
-            match compare(c.last, seqno) {
+            match seqno::compare(c.last, seqno) {
                 Less => {
                     c.received = c.received.wrapping_add(1);
                     c.expected = c
@@ -196,12 +227,12 @@ impl Cache {
                         c.cycle = c.cycle.wrapping_add(1);
                     }
                     c.last = seqno;
-                    if c.keyframe_valid && compare(c.keyframe, seqno) == Greater {
+                    if c.keyframe_valid && seqno::compare(c.keyframe, seqno) == Greater {
                         c.keyframe_valid = false;
                     }
                 }
                 Greater if c.received < c.expected => c.received += 1,
-                _ => {}
+                Greater | Equal => {}
             }
         }
         c.bitmap.set(seqno);
@@ -225,7 +256,7 @@ impl Cache {
     /// Records that `n` additional packets are expected (e.g. after
     /// sending NACKs).
     pub fn expect(&self, n: u32) {
-        let mut c = lock(&self.inner);
+        let mut c = self.inner.lock();
         c.expected = c.expected.wrapping_add(n);
     }
 
@@ -233,7 +264,7 @@ impl Cache {
     /// copied, or 0 if the packet is not cached.  If `result` is empty,
     /// returns the packet's length instead.
     pub fn get(&self, seqno: u16, result: &mut [u8]) -> u16 {
-        let c = lock(&self.inner);
+        let c = self.inner.lock();
         c.entries
             .iter()
             .find(|e| e.length != 0 && e.seqno == seqno)
@@ -248,14 +279,14 @@ impl Cache {
 
     /// Returns the highest seqno seen, if any packet was stored.
     pub fn last(&self) -> Option<u16> {
-        let c = lock(&self.inner);
+        let c = self.inner.lock();
         c.last_valid.then_some(c.last)
     }
 
     /// Like [`Cache::get`], but looks only at `index` (as returned by
     /// [`Cache::store`]).
     pub fn get_at(&self, seqno: u16, index: u16, result: &mut [u8]) -> u16 {
-        let c = lock(&self.inner);
+        let c = self.inner.lock();
         match c.entries.get(usize::from(index)) {
             Some(e) if e.seqno == seqno => copy_out(e, result),
             _ => 0,
@@ -265,21 +296,21 @@ impl Cache {
     /// Returns the seqno of the last seen keyframe, unless newer packets
     /// have since overtaken it in a way that makes it stale.
     pub fn keyframe(&self) -> Option<u16> {
-        let c = lock(&self.inner);
+        let c = self.inner.lock();
         c.keyframe_valid.then_some(c.keyframe)
     }
 
     /// Resizes the cache.  This might invalidate indices of recently stored
     /// packets.  Capacities outside `1..=65535` are ignored.
     pub fn resize(&self, capacity: usize) {
-        lock(&self.inner).resize(capacity);
+        self.inner.lock().resize(capacity);
     }
 
     /// Like [`Cache::resize`], but only resizes if the capacity changes
     /// significantly and recent indices stay valid.  Returns true if the
     /// cache was resized.
     pub fn resize_cond(&self, capacity: usize) -> bool {
-        let mut c = lock(&self.inner);
+        let mut c = self.inner.lock();
         let current = c.entries.len();
 
         if !valid_capacity(capacity) || (current >= capacity * 3 / 4 && current < capacity * 2) {
@@ -295,24 +326,37 @@ impl Cache {
         true
     }
 
+    /// Returns statistics about received packets.
+    #[must_use]
+    pub fn stats(&self) -> Stats {
+        self.inner.lock().stats()
+    }
+
+    /// Returns statistics about received packets, and resets the counters
+    /// that aren't totals.
+    pub fn take_stats(&self) -> Stats {
+        let mut c = self.inner.lock();
+        let s = c.stats();
+        c.total_expected = s.total_expected;
+        c.expected = 0;
+        c.total_received = s.total_received;
+        c.received = 0;
+        s
+    }
+
     /// Returns statistics about received packets, resetting the
     /// non-total counters if `reset` is true.
+    #[deprecated(since = "0.4.0", note = "use `stats`, or `take_stats` to reset")]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "Galène's signature: the ported tests call it"
+    )]
     pub fn get_stats(&self, reset: bool) -> Stats {
-        let mut c = lock(&self.inner);
-        let s = Stats {
-            received: c.received,
-            total_received: c.total_received.wrapping_add(c.received),
-            expected: c.expected,
-            total_expected: c.total_expected.wrapping_add(c.expected),
-            e_seqno: u32::from(c.cycle) << 16 | u32::from(c.last),
-        };
         if reset {
-            c.total_expected = s.total_expected;
-            c.expected = 0;
-            c.total_received = s.total_received;
-            c.received = 0;
+            self.take_stats()
+        } else {
+            self.stats()
         }
-        s
     }
 }
 
@@ -323,6 +367,16 @@ fn copy_out(e: &Entry, result: &mut [u8]) -> u16 {
 }
 
 impl Inner {
+    fn stats(&self) -> Stats {
+        Stats {
+            received: self.received,
+            total_received: self.total_received.wrapping_add(self.received),
+            expected: self.expected,
+            total_expected: self.total_expected.wrapping_add(self.expected),
+            e_seqno: u32::from(self.cycle) << 16 | u32::from(self.last),
+        }
+    }
+
     fn resize(&mut self, capacity: usize) {
         let len = self.entries.len();
         if len == capacity || !valid_capacity(capacity) {
@@ -332,7 +386,7 @@ impl Inner {
         let e = &mut self.entries;
         if capacity > len {
             // open a gap of empty slots at the tail
-            e.splice(tail..tail, std::iter::repeat_n(EMPTY, capacity - len));
+            e.splice(tail..tail, iter::repeat_n(EMPTY, capacity - len));
         } else if capacity > tail {
             // drop the oldest packets, just after the tail
             e.drain(tail..tail + len - capacity);
@@ -345,10 +399,11 @@ impl Inner {
     }
 }
 
-/// Takes a non-empty sorted list of seqnos and computes a NACK pair
-/// `(first, bitmap)` covering a prefix of the list.  Returns it with the
-/// part of the list that couldn't be covered, or `None` if `seqnos` is
-/// empty.
+/// Computes a NACK pair `(first, bitmap)` for a prefix of `seqnos`.
+///
+/// `seqnos` is a sorted list. Returns the pair with the part of the list
+/// that couldn't be covered, or `None` if `seqnos` is empty.
+#[must_use]
 pub fn to_bitmap(seqnos: &[u16]) -> Option<(u16, u16, &[u16])> {
     let (&first, mut remain) = seqnos.split_first()?;
     let mut bitmap = 0u16;
@@ -586,8 +641,10 @@ mod tests {
     }
 
     fn store_skipping(cache: &Cache, skip: &[u16]) {
-        for i in (0..32u16).filter(|i| !skip.contains(i)) {
-            cache.store(i, false, &[i as u8]);
+        for i in 0..32u16 {
+            if !skip.contains(&i) {
+                cache.store(i, false, &[i as u8]);
+            }
         }
     }
 
@@ -605,14 +662,14 @@ mod tests {
     fn cache_stats_full() {
         let cache = Cache::new(16).unwrap();
         store_skipping(&cache, &[]);
-        assert_eq!(cache.get_stats(false), stats(32, 32));
+        assert_eq!(cache.stats(), stats(32, 32));
     }
 
     #[test]
     fn cache_stats_drop() {
         let cache = Cache::new(16).unwrap();
         store_skipping(&cache, &[8, 10]);
-        assert_eq!(cache.get_stats(false), stats(30, 32));
+        assert_eq!(cache.stats(), stats(30, 32));
     }
 
     #[test]
@@ -621,7 +678,7 @@ mod tests {
         store_skipping(&cache, &[8, 10]);
         cache.store(8, false, &[8]);
         cache.store(10, false, &[10]);
-        assert_eq!(cache.get_stats(false), stats(32, 32));
+        assert_eq!(cache.stats(), stats(32, 32));
     }
 
     #[test]
@@ -631,7 +688,7 @@ mod tests {
         cache.expect(2);
         cache.store(8, false, &[8]);
         cache.store(10, false, &[10]);
-        assert_eq!(cache.get_stats(false), stats(32, 34));
+        assert_eq!(cache.stats(), stats(32, 34));
     }
 
     // Not in Galène: inputs from the network must not panic.
@@ -656,4 +713,6 @@ mod tests {
     clippy::manual_range_contains,
     reason = "the port keeps Go's comparisons"
 )]
+#[expect(deprecated, reason = "Galène's test reads the stats with get_stats")]
+#[expect(clippy::absolute_paths, reason = "Galène's test, kept as ported")]
 mod galene_packetcache_test;

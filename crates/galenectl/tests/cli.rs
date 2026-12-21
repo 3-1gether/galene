@@ -6,9 +6,10 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{self, Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{fs, mem, thread};
 
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -42,7 +43,7 @@ fn serve(responses: Vec<Resp>) -> (String, Arc<Mutex<Vec<Req>>>) {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let log = Arc::new(Mutex::new(Vec::new()));
     let log2 = log.clone();
-    std::thread::spawn(move || {
+    thread::spawn(move || {
         let mut responses = responses.into_iter();
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
@@ -96,9 +97,9 @@ fn serve(responses: Vec<Resp>) -> (String, Arc<Mutex<Vec<Req>>>) {
 fn tmpdir() -> PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cli-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cli-{}-{n}", process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
     d
 }
 
@@ -144,7 +145,7 @@ fn api(responses: Vec<Resp>, args: &[&str], stdin: &str) -> (Output, Vec<Req>) {
     ];
     a.extend(args);
     let out = run(&a, stdin);
-    let reqs = std::mem::take(&mut *log.lock());
+    let reqs = mem::take(&mut *log.lock());
     (out, reqs)
 }
 
@@ -571,7 +572,7 @@ fn check_pbkdf2(pw: &Value, password: &str) {
         pw["iterations"].as_u64().unwrap() as u32,
         &mut theirs,
     );
-    assert_eq!(key, theirs);
+    assert_eq!(key, theirs, "the key PBKDF2 derives from the password");
 }
 
 #[test]
@@ -778,15 +779,15 @@ fn show_group() {
 fn config_file() {
     let (base, log) = serve(vec![(204, &[], "")]);
     let dir = tmpdir();
-    std::fs::create_dir_all(dir.join("galene")).unwrap();
+    fs::create_dir_all(dir.join("galene")).unwrap();
     let conf = json!({"server": base, "admin-username": "admin", "admin-token": "tok"});
-    std::fs::write(dir.join("galene/galenectl.json"), conf.to_string()).unwrap();
+    fs::write(dir.join("galene/galenectl.json"), conf.to_string()).unwrap();
     let o = run_in(&dir, &["delete-group", "-group", "g"], "");
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     // the token takes precedence over the username
     assert_eq!(log.lock()[0].header("authorization"), Some("Bearer tok"));
 
-    std::fs::write(dir.join("other.json"), r#"{"server": "x", "bogus": 1}"#).unwrap();
+    fs::write(dir.join("other.json"), r#"{"server": "x", "bogus": 1}"#).unwrap();
     let o = run_in(&dir, &["-config", "other.json", "list-groups"], "");
     assert_eq!(code(&o), 1);
     assert!(stderr(&o).contains(" Failed to read configuration file: "));
@@ -853,10 +854,10 @@ fn initial_setup() {
         )
     );
     assert_eq!(
-        std::fs::read_to_string(&ctlconf).unwrap(),
+        fs::read_to_string(&ctlconf).unwrap(),
         "{\n    \"server\": \"https://galene.example.org:8443\",\n    \"admin-username\": \"admin\",\n    \"admin-password\": \"pw\"\n}\n"
     );
-    let galene = std::fs::read_to_string(dir.join("config.json")).unwrap();
+    let galene = fs::read_to_string(dir.join("config.json")).unwrap();
     assert!(galene.starts_with("{\n    \"writableGroups\": true,\n    \"users\": {\n        \"admin\": {\n            \"password\": {\n                \"type\": \"bcrypt\",\n                \"key\": \"$2a$12$"), "{galene}");
     let v: Value = serde_json::from_str(&galene).unwrap();
     assert_eq!(v["users"]["admin"]["permissions"], "admin");
@@ -870,7 +871,7 @@ fn initial_setup() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(
             (
                 mode(&dir.join("config.json")),
@@ -903,7 +904,7 @@ fn initial_setup() {
     );
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     assert_eq!(
-        std::fs::read_to_string(dir.join("galene.json")).unwrap(),
+        fs::read_to_string(dir.join("galene.json")).unwrap(),
         "{\n    \"writableGroups\": true\n}\n"
     );
 

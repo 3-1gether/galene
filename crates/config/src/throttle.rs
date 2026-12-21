@@ -1,6 +1,9 @@
-//! Limits password guessing (not in Go Galène): after a few wrong passwords for an account, its
-//! password isn't checked for a while, doubling up to a quarter of an hour; the right one resets
-//! it. Accounts are keyed by group ("" for config.json's users) and username.
+//! Limits password guessing, which Go Galène doesn't.
+//!
+//! After a few wrong passwords for an account, its password isn't checked for a while, doubling up
+//! to a quarter of an hour; the right one resets it. Accounts are keyed by group ("" for
+//! config.json's users) and username. The state is global to the process and shared by all
+//! threads.
 //!
 //! Wrong passwords count against who sent them, when the caller says who that is (the `sender`
 //! of each function, `None` when unknown): someone guessing at an account doesn't make its owner
@@ -9,16 +12,44 @@
 //! or logged.
 //!
 //! The table of failures has a limit, and anyone can make up names to fill it
-//! ([`record_wrong`]): when it's full, made-up names go before accounts ([`matches`]), and an
+//! ([`record_wrong`]): when it's full, made-up names go before accounts ([`matches()`]), and an
 //! account's count for one sender before its count for everyone, so no flood of them wipes an
 //! account's count. That holds while accounts are fewer than the table's entries: where anyone may
 //! make accounts, thousands of them can push out another account's count for everyone.
 //!
 //! Off until [`enable`]d, as the server does when it starts: Galène's own tests try one wrong
 //! password after another, as Go allows.
+//!
+//! # Examples
+//!
+//! ```
+//! use std::net::IpAddr;
+//!
+//! use galene_config::{Password, throttle};
+//!
+//! throttle::enable();
+//! let stored = Password::plain("secret");
+//! let (guesser, owner) = (IpAddr::from([192, 0, 2, 1]), IpAddr::from([198, 51, 100, 7]));
+//!
+//! // After five wrong passwords, the account waits, for their sender only.
+//! for _ in 0..5 {
+//!     assert!(!throttle::matches("example", "user", &stored, "guess", Some(guesser))?);
+//! }
+//! assert!(throttle::wait("example", "user", Some(guesser)).is_some());
+//! // While it waits, even the right password fails, as a wrong one would.
+//! assert!(throttle::matches("example", "user", &stored, "secret", Some(guesser)).is_err());
+//! // Its owner isn't held up.
+//! assert!(throttle::matches("example", "user", &stored, "secret", Some(owner))?);
+//!
+//! // A name that isn't an account's counts too, so that waiting doesn't tell which names exist.
+//! throttle::record_wrong("example", "nobody", Some(guesser));
+//! throttle::record_right("example", "nobody", Some(guesser));
+//! assert!(throttle::wait("example", "nobody", Some(guesser)).is_none());
+//! # Ok::<(), galene_config::Error>(())
+//! ```
 
 use std::collections::HashMap;
-use std::hash::{BuildHasher, RandomState};
+use std::hash::RandomState;
 use std::net::IpAddr;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,6 +87,8 @@ enum Who {
 impl Who {
     /// Who sent a password from `sender`.
     fn of(sender: Option<IpAddr>) -> Who {
+        use std::hash::BuildHasher;
+
         match sender.map(|a| a.to_canonical()) {
             None => Who::Anyone,
             Some(IpAddr::V4(a)) => Who::Sender(KEY.hash_one(a)),
@@ -69,7 +102,7 @@ struct Entry {
     failures: u32,
     last: Instant,
     until: Option<Instant>,
-    /// Counted by [`matches`]: the name is an account's, not one anybody can make up.
+    /// Counted by [`matches()`]: the name is an account's, not one anybody can make up.
     account: bool,
 }
 
@@ -80,13 +113,13 @@ static ENTRIES: LazyLock<Mutex<HashMap<Key, Entry>>> = LazyLock::new(Default::de
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
-/// Turns the limit on (or off, for tests).
-pub fn enable(on: bool) {
-    ENABLED.store(on, Ordering::Relaxed);
+/// Turns the limit on ([`reset`] turns it off, for tests).
+pub fn enable() {
+    ENABLED.store(true, Ordering::Relaxed);
 }
 
 /// How long until the password of `user` in `group` may be checked again for `sender`; `None`:
-/// now.
+/// now, and always while the limit is off.
 pub fn wait(group: &str, user: &str, sender: Option<IpAddr>) -> Option<Duration> {
     if !ENABLED.load(Ordering::Relaxed) {
         return None;
@@ -108,14 +141,15 @@ fn waiting(entries: &HashMap<Key, Entry>, group: &str, user: &str, who: Who) -> 
         .max()
 }
 
-/// Records a wrong password given for `user` in `group` by `sender`. Whoever tells clients that
-/// they must wait should record wrong ones for names that don't exist too, or the wait tells
-/// which names do. Those go here, never through [`matches`] (with a stand-in password, say):
-/// what it counts is an account's, which outlasts them when the table is full. So after a flood
-/// of made-up names, a name that still waits is an account's; to hide even that, answer a wait
-/// as a wrong password, as [`matches`] does.
+/// Records a wrong password given for `user` in `group` by `sender`.
+///
+/// Whoever tells clients that they must wait should record wrong ones for names that don't exist
+/// too, or the wait tells which names do. Those go here, never through [`matches()`] (with a
+/// stand-in password, say): what it counts is an account's, which outlasts them when the table is
+/// full. So after a flood of made-up names, a name that still waits is an account's; to hide even
+/// that, answer a wait as a wrong password, as [`matches()`] does.
 pub fn record_wrong(group: &str, user: &str, sender: Option<IpAddr>) {
-    fail(group, user, Who::of(sender), false);
+    fail(group, user, Who::of(sender), Name::Any);
 }
 
 /// Records a right password given for `user` in `group` by `sender`: it forgets the failures
@@ -135,14 +169,24 @@ fn forget(group: &str, user: &str, who: Who) {
     }
 }
 
-/// [`record_wrong`], for an account's password when `account`: then a wrong one is counted before
-/// it's checked ([`matches`]), so not while the account waits (`false`).
-fn fail(group: &str, user: &str, who: Who, account: bool) -> bool {
+/// Whose name a wrong password was given for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Name {
+    /// Any name, which anybody can make up ([`record_wrong`]).
+    Any,
+    /// An account's ([`matches()`]).
+    Account,
+}
+
+/// [`record_wrong`], or for an account's password: then a wrong one is counted before it's checked
+/// ([`matches()`]), so not while the account waits (`false`).
+fn fail(group: &str, user: &str, who: Who, name: Name) -> bool {
     if !ENABLED.load(Ordering::Relaxed) {
         return true;
     }
     let mut entries = ENTRIES.lock();
     let key = |who| (group.to_owned(), user.to_owned(), who);
+    let account = name == Name::Account;
     if account && waiting(&entries, group, user, who).is_some() {
         return false;
     }
@@ -186,10 +230,19 @@ fn fail(group: &str, user: &str, who: Who, account: bool) -> bool {
     true
 }
 
-/// Checks `given`, sent by `sender`, against `password`, the password of `user` in `group`,
-/// unless that account is waiting (then as a wrong password, so the wait reveals nothing more). A
-/// check counts as a wrong one from its start until it's found right, so checks started together
-/// can't all get in before the wait.
+/// Checks `given`, sent by `sender`, against `password`, the password of `user` in `group`.
+///
+/// While that account waits for `sender` ([`wait`]), the password isn't checked: the check fails as
+/// a wrong password does, so the wait reveals nothing more. A check counts as a wrong one from its
+/// start until it's found right, so checks started together can't all get in before the wait.
+/// Hashing a password (pbkdf2, bcrypt) takes a while and blocks the calling thread.
+///
+/// # Errors
+///
+/// [`Error::NotAuthorised`] with [`NotAuthorised::BadPassword`] while the account waits, which is
+/// the error a wrong password gets from
+/// [`Description::authenticate`](crate::Description::authenticate); and [`Password::matches`]'s
+/// errors for a malformed password entry.
 pub fn matches(
     group: &str,
     user: &str,
@@ -198,7 +251,7 @@ pub fn matches(
     sender: Option<IpAddr>,
 ) -> Result<bool, Error> {
     let who = Who::of(sender);
-    if !fail(group, user, who, true) {
+    if !fail(group, user, who, Name::Account) {
         return Err(NotAuthorised::BadPassword.into());
     }
     let right = password.matches(given)?;
@@ -211,13 +264,15 @@ pub fn matches(
 /// Forgets every failure, and turns the limit off (tests start from a clean state).
 #[doc(hidden)]
 pub fn reset() {
-    enable(false);
+    ENABLED.store(false, Ordering::Relaxed);
     ENTRIES.lock().clear();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Barrier;
+    use std::thread;
 
     /// The tests here share the switch and the table.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -232,7 +287,7 @@ mod tests {
             wait("throttle-g", "u", None).is_none() && ENTRIES.lock().is_empty(),
             "off"
         );
-        enable(true);
+        enable();
         for _ in 0..FREE - 1 {
             assert!(!matches("throttle-g", "u", &pw, "wrong", None).unwrap());
         }
@@ -266,7 +321,7 @@ mod tests {
     fn a_guesser_makes_itself_wait_not_the_owner() {
         let _one = ONE_AT_A_TIME.lock();
         reset();
-        enable(true);
+        enable();
         let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
         let (guesser, owner) = (ip("203.0.113.5"), ip("203.0.113.6"));
         let pw = Password::plain("right");
@@ -333,7 +388,7 @@ mod tests {
     fn made_up_names_dont_push_out_an_account() {
         let _one = ONE_AT_A_TIME.lock();
         reset();
-        enable(true);
+        enable();
         let guesser = Some(IpAddr::from([203, 0, 113, 7]));
         let pw = Password::plain("right");
         for _ in 0..FREE {
@@ -369,7 +424,7 @@ mod tests {
     fn after_a_flood_a_made_up_name_waits_as_an_account_does() {
         let _one = ONE_AT_A_TIME.lock();
         reset();
-        enable(true);
+        enable();
         for i in 0..3 * MAX_ENTRIES {
             record_wrong("throttle-m", &format!("nobody-{i}"), sender(i));
         }
@@ -395,7 +450,7 @@ mod tests {
     fn an_accounts_count_from_everyone_goes_last() {
         let _one = ONE_AT_A_TIME.lock();
         reset();
-        enable(true);
+        enable();
         let pw = Password::plain("right");
         for i in 0..FREE_ALL as usize {
             assert!(!matches("throttle-a", "u", &pw, "wrong", sender(i)).unwrap());
@@ -436,8 +491,8 @@ mod tests {
     /// `each` wrong passwords for `user` at once from each of `senders` senders: how many were
     /// checked.
     fn checked_at_once(user: &str, pw: &Password, senders: usize, each: usize) -> usize {
-        let start = std::sync::Barrier::new(senders * each);
-        std::thread::scope(|s| {
+        let start = Barrier::new(senders * each);
+        thread::scope(|s| {
             let threads: Vec<_> = (0..senders * each)
                 .map(|i| {
                     let start = &start;
@@ -459,7 +514,7 @@ mod tests {
     fn checks_started_together_get_no_more_tries() {
         let _one = ONE_AT_A_TIME.lock();
         reset();
-        enable(true);
+        enable();
         // Slow, as a real hash is, so that the checks overlap.
         let pw = Password::pbkdf2("right", 10_000, 32, 8);
         assert_eq!(

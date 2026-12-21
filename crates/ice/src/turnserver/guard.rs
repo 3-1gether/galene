@@ -12,11 +12,13 @@
 //! relays per person (the tag of their credential) and per address, and what one relay may ask
 //! for, and passes data and requests for a relay only from clients the crate gave one.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
+use std::{iter, str};
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -24,7 +26,7 @@ use ring::hmac;
 use tokio::time::Instant;
 use webrtc_util::Conn;
 
-use super::{Holder, Issuer, REALM, unix_now};
+use super::turn_server::{self, Holder, Issuer, REALM};
 
 // STUN message types and attributes
 const BINDING_REQUEST: u16 = 0x0001;
@@ -91,13 +93,13 @@ const ANSWERS_HOME: (f64, f64) = (1024.0, 8.0);
 const ALLOCATIONS_PER_ADDRESS: (f64, f64) = (512.0, 16.0);
 /// One person (a tag) may hold an eighth of the server's relays, 128 of 1,024: a phone in a
 /// six-person call holds 12 to 24, 28 while it shares its screen, a person has at most four clients
-/// in calls (2gether's max-clients-per-user), and an ICE restart briefly holds one connection's
-/// twice. The server's own tag is held only to the server's cap.
+/// in calls (with `max-clients-per-user` set to four), and an ICE restart briefly holds one
+/// connection's twice. The server's own tag is held only to the server's cap.
 const PERSON_SHARE: usize = 8;
 /// One address outside may hold half of them, whoever it holds them for: a household's people
 /// each have their share, and no address takes the whole server.
 const ADDRESS_SHARE: usize = 2;
-/// Requests one relay may make (Refresh, CreatePermission, ChannelBind), each a scan of the
+/// Requests one relay may make (`Refresh`, `CreatePermission`, `ChannelBind`), each a scan of the
 /// crate's nonces: a few dozen when it starts, then one every few minutes.
 const REQUESTS_PER_RELAY: (f64, f64) = (32.0, 0.2);
 /// Peer addresses and channels one relay may hold, each a task and ~2 KB in the crate: a
@@ -181,10 +183,10 @@ impl Slot {
         self.holders.iter().any(|h| h.0 == ip && h.1 > now)
     }
 
-    /// Takes a token for an answer to `ip`, about a nonce gone stale if `stale`: from those given a
-    /// nonce or a relay here if it is either, else from anyone's.
-    fn answer(&mut self, ip: IpAddr, stale: bool, now: Instant) -> bool {
-        let (bucket, limit) = if stale || self.holder(ip, now) {
+    /// Takes a token for an answer to `ip`, about what `about` says: from those given a nonce or a
+    /// relay here if it is either, else from anyone's.
+    fn answer(&mut self, ip: IpAddr, about: About, now: Instant) -> bool {
+        let (bucket, limit) = if about == About::StaleNonce || self.holder(ip, now) {
             (&mut self.given, ANSWERS_GIVEN)
         } else {
             (&mut self.anyone, ANSWERS_PER_ADDRESS)
@@ -198,6 +200,15 @@ impl Slot {
         self.holders.insert(0, (ip, until));
         self.holders.truncate(4);
     }
+}
+
+/// What an answer to a request is about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum About {
+    /// A nonce given here that went stale.
+    StaleNonce,
+    /// Anything else.
+    Other,
 }
 
 /// A client's relay, as the crate's answers describe it.
@@ -234,7 +245,10 @@ impl Relay {
         let mut peers = self.peers.clone();
         peers.retain(|p| p.1 > now);
         // the crate's relays are IPv4 and refuse other peers
-        for v in named(ATTR_PEER).filter(|v| v.len() == 8) {
+        for v in named(ATTR_PEER) {
+            if v.len() != 8 {
+                continue;
+            }
             hold(
                 &mut peers,
                 [v[4], v[5], v[6], v[7]],
@@ -280,14 +294,14 @@ struct State {
 
 /// A request's credentials, as the crate reads them.
 #[derive(Debug, PartialEq)]
-enum Credentials<'a> {
+enum Credentials<'msg> {
     /// None, or not the server's: the crate asks for them (401).
     Missing,
     /// Issued by the server, with this nonce: the crate goes on if it has it, else asks for a fresh
     /// one (438). Once it has expired, the crate takes it only for the relay it gave for it.
     Valid {
-        nonce: &'a [u8],
-        user: &'a str,
+        nonce: &'msg [u8],
+        user: &'msg str,
         expired: bool,
     },
 }
@@ -311,6 +325,10 @@ pub(super) enum Transport {
     Tcp,
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "turns a decision, never a literal, into a verdict"
+)]
 fn pass(yes: bool) -> Verdict {
     if yes { Verdict::Pass } else { Verdict::Drop }
 }
@@ -445,7 +463,12 @@ impl Guard {
                 // not given here, or gone stale: answered, as below, and charged for it now, before
                 // it is hashed, over TCP too
                 age => {
-                    if !slot.answer(ip, age.is_some(), now) {
+                    let about = if age.is_some() {
+                        About::StaleNonce
+                    } else {
+                        About::Other
+                    };
+                    if !slot.answer(ip, about, now) {
                         return Verdict::Drop;
                     }
                     answered = true;
@@ -471,7 +494,7 @@ impl Guard {
                 expired: true,
                 ..
             } if relay.is_none_or(|r| *r.user != *user) => Credentials::Missing,
-            c => c,
+            c @ (Credentials::Missing | Credentials::Valid { .. }) => c,
         };
         // the answer's code, and whether the crate may be handed the request to make a fresh
         // nonce: it would let one made for another slot through
@@ -514,7 +537,7 @@ impl Guard {
             },
         };
         // a TCP client is at its address, and no one else can be sent its answers
-        if !(answered || transport == Transport::Tcp || slot.answer(ip, false, now)) {
+        if !(answered || transport == Transport::Tcp || slot.answer(ip, About::Other, now)) {
             return Verdict::Drop;
         }
         match slot.current(now) {
@@ -526,14 +549,14 @@ impl Guard {
 
     /// The request `b`'s credentials as the crate reads them, or `None` if it refuses them as
     /// malformed (400).
-    fn credentials<'a>(&self, b: &'a [u8]) -> Option<Credentials<'a>> {
+    fn credentials<'msg>(&self, b: &'msg [u8]) -> Option<Credentials<'msg>> {
         let find = |t| attributes(b).find(|a| a.1 == t);
         let (sha256, sha1) = (find(ATTR_INTEGRITY_SHA256), find(ATTR_INTEGRITY));
         if sha256.is_none() && sha1.is_none() {
             return Some(Credentials::Missing);
         }
         let value = |t| signed(b).find(|a| a.1 == t).map(|a| a.2);
-        let text = |t| value(t).and_then(|v| std::str::from_utf8(v).ok());
+        let text = |t| value(t).and_then(|v| str::from_utf8(v).ok());
         let (Some(nonce), Some(user), Some(realm)) =
             (text(ATTR_NONCE), text(ATTR_USERNAME), text(ATTR_REALM))
         else {
@@ -560,7 +583,7 @@ impl Guard {
                 Some((expiry, key)) if verified(&key) => Credentials::Valid {
                     nonce: nonce.as_bytes(),
                     user,
-                    expired: expiry <= unix_now(),
+                    expired: expiry <= turn_server::unix_now(),
                 },
                 _ => Credentials::Missing,
             },
@@ -709,7 +732,7 @@ fn stun_type(b: &[u8]) -> Option<u16> {
 /// The attributes of the STUN message `b` as (offset, type, value), up to one that overruns it.
 fn attributes(b: &[u8]) -> impl Iterator<Item = (usize, u16, &[u8])> {
     let mut at = 20;
-    std::iter::from_fn(move || {
+    iter::from_fn(move || {
         let header = b.get(at..at + 4)?;
         let len = usize::from(u16::from_be_bytes([header[2], header[3]]));
         let attribute = (
@@ -813,7 +836,7 @@ impl Conn for Guarded {
     async fn close(&self) -> webrtc_util::Result<()> {
         self.conn.close().await
     }
-    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
         self
     }
 }
@@ -834,7 +857,7 @@ mod tests {
     };
     use stun::textattrs::TextAttribute;
     use tokio::net::UdpSocket;
-    use turn::auth::generate_auth_key;
+    use turn::auth;
     use turn::proto::PROTO_UDP;
     use turn::proto::channum::ChannelNumber;
     use turn::proto::lifetime::Lifetime;
@@ -842,20 +865,27 @@ mod tests {
     use turn::proto::relayaddr::RelayedAddress;
     use turn::proto::reqtrans::RequestedTransport;
 
-    use super::super::Auth;
+    use super::super::turn_server::Auth;
     use super::Transport::{Tcp, Udp};
     use super::*;
     use crate::IceServer;
+    use std::net;
+    use std::ops::{Range, RangeInclusive};
+    use std::sync::LazyLock;
+    use tokio::time;
+    use turn::relay::relay_none::RelayAddressGeneratorNone;
+    use turn::server::Server;
+    use turn::server::config::{ConnConfig, ServerConfig};
+    use webrtc_util::vnet::net::Net;
 
     /// The tests' credentials, and alice's.
-    static ISSUER: std::sync::LazyLock<Arc<Issuer>> =
-        std::sync::LazyLock::new(|| Arc::new(Issuer::new().unwrap()));
-    static ALICE: std::sync::LazyLock<(String, String)> =
-        std::sync::LazyLock::new(|| issued(Holder::User("alice"), 3600));
+    static ISSUER: LazyLock<Arc<Issuer>> = LazyLock::new(|| Arc::new(Issuer::try_new().unwrap()));
+    static ALICE: LazyLock<(String, String)> =
+        LazyLock::new(|| issued(Holder::User("alice"), 3600));
 
     /// A credential for `who` that expires `secs` from now, or ago if negative.
     fn issued(who: Holder, secs: i64) -> (String, String) {
-        ISSUER.issue(who, unix_now().saturating_add_signed(secs))
+        ISSUER.issue(who, turn_server::unix_now().saturating_add_signed(secs))
     }
 
     fn guard() -> Guard {
@@ -864,7 +894,7 @@ mod tests {
 
     /// The long-term key of alice's credential.
     fn alice_key() -> Vec<u8> {
-        generate_auth_key(&ALICE.0, REALM, &ALICE.1)
+        auth::generate_auth_key(&ALICE.0, REALM, &ALICE.1)
     }
 
     fn build(typ: MessageType, setters: Vec<Box<dyn Setter>>) -> Vec<u8> {
@@ -1131,15 +1161,13 @@ mod tests {
         // the crate alone
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let at = udp.local_addr().unwrap();
-        let server = turn::server::Server::new(turn::server::config::ServerConfig {
-            conn_configs: vec![turn::server::config::ConnConfig {
+        let server = Server::new(ServerConfig {
+            conn_configs: vec![ConnConfig {
                 conn: Arc::new(udp),
-                relay_addr_generator: Box::new(
-                    turn::relay::relay_none::RelayAddressGeneratorNone {
-                        address: "127.0.0.1".into(),
-                        net: Arc::new(webrtc_util::vnet::net::Net::new(None)),
-                    },
-                ),
+                relay_addr_generator: Box::new(RelayAddressGeneratorNone {
+                    address: "127.0.0.1".into(),
+                    net: Arc::new(Net::new(None)),
+                }),
             }],
             realm: REALM.into(),
             auth_handler: Arc::new(Auth(ISSUER.clone())),
@@ -1154,7 +1182,7 @@ mod tests {
         let ask = async |b: &[u8]| {
             client.send(b).await.unwrap();
             let mut buf = [0u8; 1500];
-            let n = tokio::time::timeout(Duration::from_millis(500), client.recv(&mut buf))
+            let n = time::timeout(Duration::from_millis(500), client.recv(&mut buf))
                 .await
                 .ok()?
                 .ok()?;
@@ -1167,7 +1195,7 @@ mod tests {
         assert_eq!(g.admit(&first, me, 0, Udp), Verdict::Pass);
         let answer = ask(&first).await.unwrap();
         g.sent(&answer, me, 0);
-        let nonce = std::str::from_utf8(nonce_of(&answer).unwrap())
+        let nonce = str::from_utf8(nonce_of(&answer).unwrap())
             .unwrap()
             .to_owned();
         let transport = || {
@@ -1193,7 +1221,11 @@ mod tests {
             ],
         );
         let expired = issued(Holder::User("alice"), -1);
-        let forged = format!("{}:{}", unix_now() + 7200, super::tag(&ALICE.0));
+        let forged = format!(
+            "{}:{}",
+            turn_server::unix_now() + 7200,
+            super::tag(&ALICE.0)
+        );
         let (answered, passed, dropped) = ('a', 'p', 'd');
         for (what, b, expected) in [
             (
@@ -1262,7 +1294,7 @@ mod tests {
                     assert_eq!(a, answer, "{what}");
                 }
                 // the crate answers without a fresh nonce: the guard learns the relay from it
-                v => {
+                v @ (Verdict::Pass | Verdict::Drop) => {
                     assert_eq!(
                         expected,
                         if v == Verdict::Pass { passed } else { dropped },
@@ -1487,7 +1519,9 @@ mod tests {
                 "round {round}"
             );
             if round > 0 {
-                (0..144).for_each(|k| release(1000 + 200 * (round - 1) + k, now));
+                for k in 0..144 {
+                    release(1000 + 200 * (round - 1) + k, now);
+                }
             }
         }
         // past half of the relays, with shares to spare, until one is released
@@ -1533,7 +1567,7 @@ mod tests {
             ok
         };
         let relayed = |port| addr(&format!("203.0.113.1:{port}"));
-        let count = |credential, from, ports: std::ops::Range<u16>| {
+        let count = |credential, from, ports: Range<u16>| {
             ports
                 .filter(|&p| allocated(credential, at(from, p), relayed(p)))
                 .count()
@@ -1610,10 +1644,7 @@ mod tests {
             "a Refresh without a relay"
         );
         // a relay given for it before it expired
-        g.state
-            .lock()
-            .allocating
-            .insert(0, (a, expired.0.clone().into()));
+        g.state.lock().allocating.insert(0, (a, expired.0.into()));
         g.sent_at(&granted(METHOD_ALLOCATE, 600), a, 0, t);
         assert_eq!(g.admit_at(&refresh, a, 0, Udp, t), Verdict::Pass);
         let other = issued(Holder::User("alice"), -2);
@@ -1814,7 +1845,7 @@ mod tests {
         g.sent_at(&made("old"), a, 0, t);
         g.sent_at(&made("new"), a, 0, t + ROTATE);
         let t = t + NONCE_LIFETIME;
-        let forged = format!("{}:{}", unix_now() + 7777, tag(&ALICE.0));
+        let forged = format!("{}:{}", turn_server::unix_now() + 7777, tag(&ALICE.0));
         assert!(
             !ISSUER.keys.lock().contains_key(&forged),
             "derived for each request"
@@ -1979,7 +2010,7 @@ mod tests {
 
     /// A TURN server on a free port, and alice's credential.
     async fn server() -> (crate::TurnServer, IceServer, u16) {
-        let port = std::net::UdpSocket::bind("127.0.0.1:0")
+        let port = net::UdpSocket::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
@@ -1994,7 +2025,7 @@ mod tests {
     async fn ask(udp: &UdpSocket, b: &[u8]) -> Option<Vec<u8>> {
         udp.send(b).await.unwrap();
         let mut buf = [0u8; 1500];
-        let n = tokio::time::timeout(Duration::from_millis(500), udp.recv(&mut buf))
+        let n = time::timeout(Duration::from_millis(500), udp.recv(&mut buf))
             .await
             .ok()?
             .ok()?;
@@ -2007,10 +2038,8 @@ mod tests {
         udp
     }
 
-    fn succeeded(answer: &Option<Vec<u8>>) -> bool {
-        answer
-            .as_ref()
-            .is_some_and(|b| u16::from_be_bytes([b[0], b[1]]) & 0x0110 == 0x0100)
+    fn succeeded(answer: Option<&[u8]>) -> bool {
+        answer.is_some_and(|b| u16::from_be_bytes([b[0], b[1]]) & 0x0110 == 0x0100)
     }
 
     /// A nonce taken from one address gets no relay from others, as from forged addresses.
@@ -2019,7 +2048,7 @@ mod tests {
         let (ts, alice, port) = server().await;
         let given = socket("127.0.0.2:0", port).await;
         let nonce = ask(&given, &bare(METHOD_ALLOCATE)).await.unwrap();
-        let nonce = std::str::from_utf8(nonce_of(&nonce).unwrap())
+        let nonce = str::from_utf8(nonce_of(&nonce).unwrap())
             .unwrap()
             .to_owned();
         let transport = vec![Box::new(RequestedTransport {
@@ -2037,7 +2066,7 @@ mod tests {
         for i in 10..18 {
             let forged = socket(&format!("127.0.0.{i}:0"), port).await;
             let answer = ask(&forged, &allocate).await;
-            relays += usize::from(succeeded(&answer));
+            relays += usize::from(succeeded(answer.as_deref()));
             // with a nonce made for its slot, it is told to use that one
             ask(&forged, &bare(METHOD_ALLOCATE)).await.unwrap();
             let answer = ask(&forged, &allocate).await;
@@ -2045,12 +2074,12 @@ mod tests {
                 answer.as_ref().is_some_and(|b| nonce_of(b).is_some()),
                 "told to use its own"
             );
-            relays += usize::from(succeeded(&answer));
+            relays += usize::from(succeeded(answer.as_deref()));
         }
         // none, unless an address shares the slot of 127.0.0.2 (one chance in 4,096 each)
         assert!(relays <= 2, "{relays} relays");
         assert!(
-            succeeded(&ask(&given, &allocate).await),
+            succeeded(ask(&given, &allocate).await.as_deref()),
             "from the address it was given to"
         );
         ts.stop().await.unwrap();
@@ -2062,7 +2091,7 @@ mod tests {
         let (ts, alice, port) = server().await;
         let udp = socket("127.0.0.2:0", port).await;
         let nonce = ask(&udp, &bare(METHOD_ALLOCATE)).await.unwrap();
-        let nonce = std::str::from_utf8(nonce_of(&nonce).unwrap())
+        let nonce = str::from_utf8(nonce_of(&nonce).unwrap())
             .unwrap()
             .to_owned();
         let request = |method, attributes| {
@@ -2079,9 +2108,11 @@ mod tests {
             protocol: PROTO_UDP,
         }) as Box<dyn Setter>];
         assert!(succeeded(
-            &ask(&udp, &request(METHOD_ALLOCATE, transport)).await
+            ask(&udp, &request(METHOD_ALLOCATE, transport))
+                .await
+                .as_deref()
         ));
-        let permit = |peers: std::ops::RangeInclusive<u8>| {
+        let permit = |peers: RangeInclusive<u8>| {
             let peer = |i| PeerAddress {
                 ip: Ipv4Addr::new(203, 0, 113, i).into(),
                 port: 9,
@@ -2104,16 +2135,16 @@ mod tests {
             .await,
             None
         );
-        assert!(succeeded(&ask(&udp, &permit(1..=16)).await));
+        assert!(succeeded(ask(&udp, &permit(1..=16)).await.as_deref()));
         assert_eq!(ask(&udp, &permit(17..=17)).await, None);
-        assert!(succeeded(&ask(&udp, &permit(16..=16)).await));
+        assert!(succeeded(ask(&udp, &permit(16..=16)).await.as_deref()));
         ts.stop().await.unwrap();
     }
 
     /// The nonce a server on `port` gives the address of `udp`.
     async fn nonce(udp: &UdpSocket) -> String {
         let answer = ask(udp, &bare(METHOD_ALLOCATE)).await.unwrap();
-        std::str::from_utf8(nonce_of(&answer).unwrap())
+        str::from_utf8(nonce_of(&answer).unwrap())
             .unwrap()
             .to_owned()
     }
@@ -2125,11 +2156,12 @@ mod tests {
         }) as Box<dyn Setter>];
         let (user, password) = credential;
         succeeded(
-            &ask(
+            ask(
                 udp,
                 &request_by(user, METHOD_ALLOCATE, transport, REALM, password, nonce),
             )
-            .await,
+            .await
+            .as_deref(),
         )
     }
 
@@ -2145,7 +2177,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .0
-                .issue(who, unix_now().saturating_add_signed(secs))
+                .issue(who, turn_server::unix_now().saturating_add_signed(secs))
         };
         let (alice, bob) = (
             issued(Holder::User("alice"), 3600),
@@ -2178,11 +2210,12 @@ mod tests {
         let (udp, n) = &held[0];
         let release = vec![Box::new(Lifetime(Duration::ZERO)) as Box<dyn Setter>];
         assert!(succeeded(
-            &ask(
+            ask(
                 udp,
                 &request_by(&alice.0, METHOD_REFRESH, release, REALM, &alice.1, n)
             )
             .await
+            .as_deref()
         ));
         assert!(relay_for(&four, &alice, &n4).await);
 
@@ -2193,7 +2226,7 @@ mod tests {
         );
         let elsewhere = (
             bob.0.clone(),
-            Issuer::new().unwrap().issue(Holder::User("bob"), 0).1,
+            Issuer::try_new().unwrap().issue(Holder::User("bob"), 0).1,
         );
         let wrong_tag = (format!("{expiry}:{}", super::tag(&alice.0)), bob.1.clone());
         for (what, credential) in [

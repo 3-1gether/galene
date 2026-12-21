@@ -1,7 +1,6 @@
 //! The built-in TURN server, a port of Galène's `turnserver` package.
 
-mod guard;
-
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -9,32 +8,32 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use parking_lot::Mutex as SyncMutex;
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{self, TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
+use tokio::time;
 use turn::allocation::AllocationInfo;
-use turn::auth::{AuthHandler, generate_auth_key};
+use turn::auth::{self, AuthHandler};
 use turn::relay::RelayAddressGenerator;
 use turn::relay::relay_none::RelayAddressGeneratorNone;
 use turn::relay::relay_static::RelayAddressGeneratorStatic;
 use turn::server::Server;
 use turn::server::config::{ConnConfig, ServerConfig};
-use webrtc_util::Conn;
 use webrtc_util::vnet::net::Net;
+use webrtc_util::{Conn, ifaces};
 
-use crate::{CredentialType, IceServer, rest_password};
-use guard::{Guard, Guarded, Transport};
+use super::guard::{Guard, Guarded, Transport};
+use crate::{CredentialType, IceServer, ice_config};
 
-const REALM: &str = "galene.org";
+pub(super) const REALM: &str = "galene.org";
 /// How long a credential lasts once handed out: a day, as Galène's hmac-sha1 ones. A relay given
-/// for it outlives it: the crate keeps the key of an allocation, so its Refresh, CreatePermission
-/// and ChannelBind requests go on, but no new relay is given for it.
+/// for it outlives it: the crate keeps the key of an allocation, so its `Refresh`, `CreatePermission`
+/// and `ChannelBind` requests go on, but no new relay is given for it.
 const CREDENTIAL_LIFETIME: u64 = 24 * 3600;
 /// A TCP client that sends nothing for this long is dropped: a relay in use is never this quiet,
 /// and a phone that vanished without closing would hold its connection for ever.
@@ -67,7 +66,7 @@ pub struct TurnServer {
     address: String,
     running: Mutex<Option<Running>>,
     /// While it runs, whom it gives credentials and its URLs: read for each client that joins.
-    issuer: SyncMutex<Option<(Arc<Issuer>, Vec<String>)>>,
+    pub(super) issuer: SyncMutex<Option<(Arc<Issuer>, Vec<String>)>>,
     max_relays: usize,
 }
 
@@ -81,17 +80,29 @@ struct Running {
 /// Whom a credential of the built-in server is for: the relays given for it count against its
 /// tag, and one tag may hold at most an eighth of the server's relays.
 #[derive(Clone, Copy, Debug)]
-pub enum Holder<'a> {
+#[non_exhaustive]
+pub enum Holder<'name> {
     /// A user, by username: a person's clients share their limit.
-    User(&'a str),
+    User(&'name str),
     /// A client without a username, or a WHIP session, by its id.
-    Client(&'a str),
+    Client(&'name str),
     /// This server's own connections, held only to the server's cap. Never send it to a client.
     Server,
 }
 
+/// What `-turn auto` does to the built-in server: Galène starts it unless
+/// `ice-servers.json` gives servers of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AutoTurn {
+    /// Start it.
+    Start,
+    /// Stop it.
+    Stop,
+}
+
 /// The built-in server's credentials, made as the TURN REST API makes them (coturn's
-/// use-auth-secret): the username "<expiry>:<tag>", where the tag is a keyed hash naming the
+/// use-auth-secret): the username `"<expiry>:<tag>"`, where the tag is a keyed hash naming the
 /// holder, and as password an HMAC of the username. TURN runs in the clear: the tag shows no name.
 /// Both keys are made at each start and kept in memory only. Not in Go Galène, which gives every
 /// client the same credential.
@@ -105,14 +116,14 @@ pub(crate) struct Issuer {
     /// The expiry and key of each username it issued, so that a request costs one HMAC, its
     /// integrity's, not three: forgotten all at once past `MAX_TAGS`, when they are made again for
     /// each request until their holders are given new ones.
-    keys: SyncMutex<HashMap<String, (u64, Vec<u8>)>>,
+    pub(super) keys: SyncMutex<HashMap<String, (u64, Vec<u8>)>>,
 }
 
 /// Tags kept, about 5 MB, and usernames, about 8 MB.
 const MAX_TAGS: usize = 65536;
 
 impl Issuer {
-    pub(crate) fn new() -> io::Result<Self> {
+    pub(crate) fn try_new() -> io::Result<Self> {
         let failed = |_| io::Error::other("couldn't generate the TURN secret");
         let mut secret = [0u8; 32];
         let rng = SystemRandom::new();
@@ -130,6 +141,8 @@ impl Issuer {
     /// The tag of `who`: 16 bytes of a keyed hash, prefixed so that no client can be named as a
     /// user or as the server.
     pub(crate) fn tag(&self, who: Holder) -> String {
+        use base64::Engine;
+
         let (kind, name) = match who {
             Holder::User(name) => ("u", name),
             Holder::Client(id) => ("c", id),
@@ -155,14 +168,14 @@ impl Issuer {
                 *issued = None;
             }
         }
-        let password = rest_password(&self.secret, &username);
+        let password = ice_config::rest_password(&self.secret, &username);
         let mut keys = self.keys.lock();
         if keys.len() >= MAX_TAGS {
             keys.clear();
         }
         keys.insert(
             username.clone(),
-            (expiry, generate_auth_key(&username, REALM, &password)),
+            (expiry, auth::generate_auth_key(&username, REALM, &password)),
         );
         (username, password)
     }
@@ -191,13 +204,17 @@ impl Issuer {
         }
         Some((
             expiry,
-            generate_auth_key(username, REALM, &rest_password(&self.secret, username)),
+            auth::generate_auth_key(
+                username,
+                REALM,
+                &ice_config::rest_password(&self.secret, username),
+            ),
         ))
     }
 }
 
 /// The time, as credentials give it.
-fn unix_now() -> u64 {
+pub(super) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -217,6 +234,17 @@ impl TurnServer {
 
     /// Starts the server, with fresh secrets for its credentials.  Does
     /// nothing if it is already running.
+    ///
+    /// It listens over UDP and TCP on the `-turn` port: with `"ip:port"` on
+    /// all IPv4 addresses, advertising `ip`; with `":port"` or `"auto"` (port
+    /// 1194) on each public IPv4 address of the host.
+    ///
+    /// # Errors
+    ///
+    /// If the server is disabled (an empty `-turn` address), its address
+    /// can't be resolved to an IPv4 one, the host has no public IPv4 address
+    /// (with `":port"` or `"auto"`), neither UDP nor TCP can listen on the
+    /// port, or its secrets or the turn crate's server can't be made.
     pub async fn start(&self) -> io::Result<()> {
         let mut running = self.running.lock().await;
         if running.is_some() {
@@ -231,7 +259,7 @@ impl TurnServer {
             &self.address
         };
         let addr = resolve_udp4(ad).await?;
-        let issuer = Arc::new(Issuer::new()?);
+        let issuer = Arc::new(Issuer::try_new()?);
 
         // (listen address, advertised relay address)
         let listen: Vec<(Ipv4Addr, Option<Ipv4Addr>)> = if !addr.ip().is_unspecified() {
@@ -281,7 +309,7 @@ impl TurnServer {
             match tcp_listener(s) {
                 Ok(listener) => {
                     let (guard, i) = (guard.clone(), conn_configs.len());
-                    let conn = TcpConn::new(
+                    let conn = TcpConn::try_new(
                         listener,
                         self.max_relays,
                         Box::new(move |a| guard.keeps(i, a)),
@@ -331,25 +359,36 @@ impl TurnServer {
         Ok(())
     }
 
-    /// Stops the server if it is running.
+    /// Stops the server if it is running; its credentials are no longer
+    /// given out.
+    ///
+    /// # Errors
+    ///
+    /// If the turn crate fails to close its listeners; the server is stopped
+    /// all the same.
     pub async fn stop(&self) -> io::Result<()> {
         let Some(running) = self.running.lock().await.take() else {
             return Ok(());
         };
         log::info!("Stopping built-in TURN server");
         self.issuer.lock().take();
-        running.tasks.iter().for_each(AbortHandle::abort);
+        for task in &running.tasks {
+            task.abort();
+        }
         running.server.close().await.map_err(io::Error::other)
     }
 
     /// Starts or stops the server according to the `-turn` flag: with
-    /// `"auto"` the server is started if `start` is true and stopped
-    /// otherwise, with `""` it is stopped, and with an explicit address
-    /// it is started.
-    pub async fn start_stop(&self, start: bool) -> io::Result<()> {
-        match self.address.as_str() {
-            "auto" if start => self.start().await,
-            "auto" | "" => self.stop().await,
+    /// `"auto"` as `auto` says, with `""` it is stopped, and with an
+    /// explicit address it is started.
+    ///
+    /// # Errors
+    ///
+    /// As [`TurnServer::start`] or [`TurnServer::stop`].
+    pub async fn start_stop(&self, auto: AutoTurn) -> io::Result<()> {
+        match (self.address.as_str(), auto) {
+            ("auto", AutoTurn::Start) => self.start().await,
+            ("auto", AutoTurn::Stop) | ("", _) => self.stop().await,
             _ => self.start().await,
         }
     }
@@ -357,6 +396,41 @@ impl TurnServer {
     /// The ICE server entry that `who` uses to reach this server, with one
     /// URL per listener (UDP then TCP, for each address) and a credential
     /// of their own that lasts a day; `None` if it is not running.
+    ///
+    /// The username is `"<expiry>:<tag>"`, the expiry in Unix seconds and the
+    /// tag a keyed hash naming the holder, and the password the base64
+    /// HMAC-SHA1 of the username (the TURN REST API's form). A holder's tag is
+    /// the same until the server restarts, so the relays of a person's
+    /// clients count together.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::UdpSocket;
+    ///
+    /// use galene_ice::{Holder, TurnServer};
+    ///
+    /// # tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+    /// // A free port, advertised on loopback.
+    /// let port = UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
+    /// let turn = TurnServer::new(&format!("127.0.0.1:{port}"));
+    /// turn.start().await?;
+    ///
+    /// let user = turn.credential(Holder::User("user")).ok_or("not running")?;
+    /// assert_eq!(user.urls[0], format!("turn:127.0.0.1:{port}"));
+    /// let tag = |username: &str| username.split_once(':').map(|(_, tag)| tag.to_owned());
+    /// let again = turn.credential(Holder::User("user")).ok_or("not running")?;
+    /// // One tag for all of a user's clients.
+    /// assert_eq!(tag(&user.username), tag(&again.username));
+    /// let client = turn.credential(Holder::Client("client-id")).ok_or("not running")?;
+    /// assert_ne!(tag(&user.username), tag(&client.username));
+    ///
+    /// turn.stop().await?;
+    /// assert!(turn.credential(Holder::User("user")).is_none());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// # })?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn credential(&self, who: Holder) -> Option<IceServer> {
         let issuer = self.issuer.lock();
         let (issuer, urls) = issuer.as_ref()?;
@@ -379,7 +453,7 @@ async fn resolve_udp4(addr: &str) -> io::Result<SocketAddrV4> {
         let port = port.parse().map_err(|_| invalid())?;
         return Ok(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
     }
-    tokio::net::lookup_host(addr)
+    net::lookup_host(addr)
         .await?
         .find_map(|a| match a {
             SocketAddr::V4(a) => Some(a),
@@ -391,7 +465,7 @@ async fn resolve_udp4(addr: &str) -> io::Result<SocketAddrV4> {
 /// Returns the public IPv4 addresses of the host: global unicast and not
 /// in RFC 1918 space.
 fn public_addresses() -> io::Result<Vec<Ipv4Addr>> {
-    let ifaces = webrtc_util::ifaces::ifaces().map_err(io::Error::other)?;
+    let ifaces = ifaces::ifaces().map_err(io::Error::other)?;
     Ok(ifaces
         .into_iter()
         .filter_map(|i| match i.addr?.ip() {
@@ -488,7 +562,7 @@ fn may_relay_to(ip: IpAddr, advertised: IpAddr, own: &[IpAddr]) -> bool {
 
 /// This host's addresses, read for each packet's check: they change (DHCP, interfaces up and down).
 fn own_addresses() -> Vec<IpAddr> {
-    webrtc_util::ifaces::ifaces()
+    ifaces::ifaces()
         .map(|ifaces| {
             ifaces
                 .into_iter()
@@ -539,7 +613,7 @@ impl Conn for OwnOnlyConn {
     async fn close(&self) -> webrtc_util::Result<()> {
         self.conn.close().await
     }
-    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
         self
     }
 }
@@ -547,7 +621,7 @@ impl Conn for OwnOnlyConn {
 /// The key of a credential the server issued that hasn't expired. The crate asks for it to give a
 /// relay, and for requests of clients without one; the key of a forged credential fails their
 /// integrity check.
-struct Auth(Arc<Issuer>);
+pub(super) struct Auth(pub(super) Arc<Issuer>);
 
 impl AuthHandler for Auth {
     fn auth_handle(
@@ -563,8 +637,8 @@ impl AuthHandler for Auth {
     }
 }
 
-/// Reads one STUN or ChannelData message from a TCP stream (RFC 8656
-/// section 12.5: ChannelData is padded to a multiple of four over TCP).
+/// Reads one STUN or `ChannelData` message from a TCP stream (RFC 8656
+/// section 12.5: `ChannelData` is padded to a multiple of four over TCP).
 pub(crate) async fn read_frame(r: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
     let mut header = [0u8; 4];
     r.read_exact(&mut header).await?;
@@ -583,7 +657,7 @@ pub(crate) async fn read_frame(r: &mut (impl AsyncRead + Unpin)) -> io::Result<V
 /// A TCP listener on `addr`: the connections it accepts take its send buffer's size, which the
 /// kernel then leaves as it is.
 fn tcp_listener(addr: SocketAddrV4) -> io::Result<TcpListener> {
-    let socket = tokio::net::TcpSocket::new_v4()?;
+    let socket = TcpSocket::new_v4()?;
     socket.set_reuseaddr(true)?;
     socket.set_send_buffer_size(TCP_SEND_BUFFER)?;
     socket.bind(addr.into())?;
@@ -616,7 +690,7 @@ struct TcpConn {
 
 impl TcpConn {
     /// Serves at most `max` clients at once.
-    fn new(listener: TcpListener, max: usize, kept: Kept) -> io::Result<Self> {
+    fn try_new(listener: TcpListener, max: usize, kept: Kept) -> io::Result<Self> {
         let local_addr = listener.local_addr()?;
         let (tx, incoming) = mpsc::channel(256);
         let writers = Writers::default();
@@ -660,7 +734,7 @@ async fn accept_loop(
                 }
                 Err(e) => {
                     log::warn!("TURN: accept: {e}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    time::sleep(Duration::from_millis(100)).await;
                 }
             },
             Some(_) = connections.join_next() => {}
@@ -713,7 +787,7 @@ async fn serve_tcp(
         }
     };
     let read = async {
-        while let Ok(Ok(frame)) = tokio::time::timeout(TCP_IDLE, read_frame(&mut r)).await {
+        while let Ok(Ok(frame)) = time::timeout(TCP_IDLE, read_frame(&mut r)).await {
             if tx.send((frame, addr)).await.is_err() {
                 break;
             }
@@ -787,7 +861,7 @@ impl Conn for TcpConn {
         Ok(())
     }
 
-    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
         self
     }
 }
@@ -798,6 +872,7 @@ mod tests {
     use turn::client::{Client, ClientConfig};
 
     use super::*;
+    use std::net;
 
     /// Client side of a TURN-over-TCP connection.
     struct TcpClientConn {
@@ -836,18 +911,18 @@ mod tests {
         async fn close(&self) -> webrtc_util::Result<()> {
             Ok(())
         }
-        fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        fn as_any(&self) -> &(dyn Any + Send + Sync) {
             self
         }
     }
 
-    /// A port free for UDP and for TCP: one taken for TCP (say by a connection in TIME_WAIT)
+    /// A port free for UDP and for TCP: one taken for TCP (say by a connection in `TIME_WAIT`)
     /// would leave the server without its TCP side.
     fn free_port() -> u16 {
         loop {
-            let u = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+            let u = net::UdpSocket::bind("0.0.0.0:0").unwrap();
             let port = u.local_addr().unwrap().port();
-            if std::net::TcpListener::bind(("0.0.0.0", port)).is_ok() {
+            if net::TcpListener::bind(("0.0.0.0", port)).is_ok() {
                 return port;
             }
         }
@@ -890,7 +965,7 @@ mod tests {
         let timeout = Duration::from_secs(5);
 
         relay.send_to(b"hello", peer_addr).await.unwrap();
-        let (n, from) = tokio::time::timeout(timeout, peer.recv_from(&mut buf))
+        let (n, from) = time::timeout(timeout, peer.recv_from(&mut buf))
             .await
             .unwrap()
             .unwrap();
@@ -898,7 +973,7 @@ mod tests {
         assert_eq!(from.port(), relay_addr.port());
 
         peer.send_to(b"world", relay_addr).await.unwrap();
-        let (n, from) = tokio::time::timeout(timeout, relay.recv_from(&mut buf))
+        let (n, from) = time::timeout(timeout, relay.recv_from(&mut buf))
             .await
             .unwrap()
             .unwrap();
@@ -914,7 +989,7 @@ mod tests {
         let port = free_port();
         let ts = TurnServer::new(&format!("127.0.0.1:{port}"));
         assert!(ts.credential(Holder::User("alice")).is_none());
-        ts.start_stop(false).await.unwrap(); // explicit address: starts anyway
+        ts.start_stop(AutoTurn::Stop).await.unwrap(); // explicit address: starts anyway
         let server = &ts.credential(Holder::User("alice")).unwrap();
         assert_eq!(
             server.urls,
@@ -965,7 +1040,7 @@ mod tests {
     /// that haven't expired.
     #[test]
     fn credentials() {
-        let issuer = Issuer::new().unwrap();
+        let issuer = Issuer::try_new().unwrap();
         let tags = [
             Holder::User("alice"),
             Holder::User("bob"),
@@ -974,24 +1049,21 @@ mod tests {
         ]
         .map(|h| issuer.tag(h));
         assert!(tags.iter().all(|t| t.len() == 22 && !t.contains("alice")));
-        assert_eq!(
-            tags.iter().collect::<std::collections::HashSet<_>>().len(),
-            4
-        );
+        assert_eq!(tags.iter().collect::<HashSet<_>>().len(), 4);
         assert_eq!(
             issuer.tag(Holder::User("alice")),
             tags[0],
             "the same at each join"
         );
         assert_ne!(
-            Issuer::new().unwrap().tag(Holder::User("alice")),
+            Issuer::try_new().unwrap().tag(Holder::User("alice")),
             tags[0],
             "but not after a restart"
         );
 
         let auth = Auth(Arc::new(issuer));
         let issuer = &auth.0;
-        let key = |user: &str, password: &str| generate_auth_key(user, REALM, password);
+        let key = |user: &str, password: &str| auth::generate_auth_key(user, REALM, password);
         let at = "192.0.2.1:9".parse().unwrap();
         let (user, password) = issuer.issue(Holder::User("alice"), unix_now() + 60);
         assert_eq!(
@@ -1069,7 +1141,7 @@ mod tests {
         )
         .await;
         let relay = client.allocate().await.unwrap();
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        time::sleep(Duration::from_secs(3)).await;
         // its permission asked for with the credential that expired
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         relay
@@ -1077,7 +1149,7 @@ mod tests {
             .await
             .unwrap();
         let mut buf = [0u8; 64];
-        let got = tokio::time::timeout(Duration::from_secs(5), peer.recv_from(&mut buf)).await;
+        let got = time::timeout(Duration::from_secs(5), peer.recv_from(&mut buf)).await;
         assert_eq!(&buf[..got.unwrap().unwrap().0], b"hello");
         let other = turn_client(
             Arc::new(UdpSocket::bind("127.0.0.2:0").await.unwrap()),
@@ -1097,11 +1169,11 @@ mod tests {
     async fn start_stop_modes() {
         let ts = TurnServer::new("");
         assert!(ts.start().await.is_err());
-        ts.start_stop(true).await.unwrap();
+        ts.start_stop(AutoTurn::Start).await.unwrap();
         assert!(ts.credential(Holder::Server).is_none());
 
         let ts = TurnServer::new("auto");
-        ts.start_stop(false).await.unwrap();
+        ts.start_stop(AutoTurn::Stop).await.unwrap();
         assert!(ts.credential(Holder::Server).is_none());
 
         assert!(TurnServer::new("nonsense").start().await.is_err());
@@ -1149,7 +1221,7 @@ mod tests {
         // Galène, so nothing reaches it.
         let port = free_port();
         let ts = TurnServer::new(&format!("203.0.113.1:{port}"));
-        ts.start_stop(false).await.unwrap();
+        ts.start_stop(AutoTurn::Stop).await.unwrap();
         let server = &ts.credential(Holder::User("alice")).unwrap();
         let client = turn_client(
             Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
@@ -1164,7 +1236,7 @@ mod tests {
             .await
             .unwrap();
         let mut buf = [0u8; 64];
-        let got = tokio::time::timeout(Duration::from_millis(800), peer.recv_from(&mut buf)).await;
+        let got = time::timeout(Duration::from_millis(800), peer.recv_from(&mut buf)).await;
         assert!(got.is_err(), "relayed to loopback");
         relay.close().await.unwrap();
         client.close().await.unwrap();
@@ -1214,7 +1286,7 @@ mod tests {
             if stopped {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            time::sleep(Duration::from_millis(50)).await;
         }
         assert!(stopped, "still listening after stop");
     }
@@ -1223,13 +1295,13 @@ mod tests {
     async fn silent_tcp_clients_are_dropped() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let conn = TcpConn::new(listener, 1, Box::new(|_| false)).unwrap();
+        let conn = TcpConn::try_new(listener, 1, Box::new(|_| false)).unwrap();
         let mut client = TcpStream::connect(addr).await.unwrap();
         client.write_all(&[0u8; 20]).await.unwrap(); // an empty STUN message: it is being served
         let mut buf = [0u8; 64];
         assert_eq!(conn.recv_from(&mut buf).await.unwrap().0, 20);
         assert_eq!(conn.writers.lock().len(), 1);
-        tokio::time::sleep(TCP_IDLE + Duration::from_secs(1)).await;
+        time::sleep(TCP_IDLE + Duration::from_secs(1)).await;
         assert_eq!(
             client.read(&mut buf).await.unwrap(),
             0,
@@ -1264,7 +1336,7 @@ mod tests {
             async move {
                 let (mut n, mut buf) = (0, [0u8; 1500]);
                 while let Ok(Ok(_)) =
-                    tokio::time::timeout(Duration::from_secs(1), flooder.recv(&mut buf)).await
+                    time::timeout(Duration::from_secs(1), flooder.recv(&mut buf)).await
                 {
                     n += 1;
                 }
@@ -1278,13 +1350,13 @@ mod tests {
                 for i in 0..u32::MAX {
                     let _ = flooder.send(&bare_allocate(i)).await;
                     if i % 100 == 0 {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        time::sleep(Duration::from_millis(5)).await;
                     }
                 }
             }
         });
-        let started = std::time::Instant::now();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = Instant::now();
+        time::sleep(Duration::from_millis(200)).await;
         relay_roundtrip(
             Arc::new(UdpSocket::bind("127.0.0.2:0").await.unwrap()),
             &server,
@@ -1300,7 +1372,7 @@ mod tests {
             "{answers} answers in {secs} s"
         );
 
-        let tcp = tokio::net::TcpSocket::new_v4().unwrap();
+        let tcp = TcpSocket::new_v4().unwrap();
         tcp.bind("127.0.0.3:0".parse().unwrap()).unwrap();
         let mut tcp = tcp
             .connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
@@ -1310,9 +1382,7 @@ mod tests {
             tcp.write_all(&bare_allocate(i)).await.unwrap();
         }
         let mut tcp_answers = 0;
-        while let Ok(Ok(_)) =
-            tokio::time::timeout(Duration::from_secs(1), read_frame(&mut tcp)).await
-        {
+        while let Ok(Ok(_)) = time::timeout(Duration::from_secs(1), read_frame(&mut tcp)).await {
             tcp_answers += 1;
         }
         assert_eq!(tcp_answers, 200);
@@ -1325,8 +1395,8 @@ mod tests {
     async fn tcp_queues_are_bounded() {
         let listener = tcp_listener(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
-        let conn = TcpConn::new(listener, 1, Box::new(|_| false)).unwrap();
-        let client = tokio::net::TcpSocket::new_v4().unwrap();
+        let conn = TcpConn::try_new(listener, 1, Box::new(|_| false)).unwrap();
+        let client = TcpSocket::new_v4().unwrap();
         client.set_recv_buffer_size(4096).unwrap(); // so that the kernel holds little of it
         let mut client = client.connect(addr).await.unwrap();
         client.write_all(&[0u8; 20]).await.unwrap();
@@ -1336,12 +1406,12 @@ mod tests {
         for _ in 0..1000 {
             conn.send_to(&[9u8; 60_000], from).await.unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        time::sleep(Duration::from_millis(500)).await;
         let room = conn.writers.lock()[&from].room.clone();
         assert!(room.available_permits() < TCP_QUEUE, "nothing queued");
         let mut got = 0;
         while let Ok(Ok(n @ 1..)) =
-            tokio::time::timeout(Duration::from_secs(1), client.read(&mut buf)).await
+            time::timeout(Duration::from_secs(1), client.read(&mut buf)).await
         {
             got += n;
         }
@@ -1363,16 +1433,15 @@ mod tests {
         let relays = Arc::new(SyncMutex::new(HashSet::new()));
         let kept = relays.clone();
         let conn =
-            TcpConn::new(listener, 100, Box::new(move |a| kept.lock().contains(&a))).unwrap();
+            TcpConn::try_new(listener, 100, Box::new(move |a| kept.lock().contains(&a))).unwrap();
         // the address of the next client served, which sent a frame
         let served = async || {
-            let next =
-                tokio::time::timeout(Duration::from_secs(5), conn.recv_from(&mut [0u8; 64])).await;
+            let next = time::timeout(Duration::from_secs(5), conn.recv_from(&mut [0u8; 64])).await;
             next.expect("none served").unwrap().1
         };
         // a client at 127.0.0.`host` that sent a frame
         let connect = async |host| {
-            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            let socket = TcpSocket::new_v4().unwrap();
             socket
                 .bind(SocketAddr::from(([127, 0, 0, host], 0)))
                 .unwrap();
@@ -1381,8 +1450,7 @@ mod tests {
             client
         };
         let closed = async |client: &mut TcpStream| {
-            let read =
-                tokio::time::timeout(Duration::from_secs(5), client.read(&mut [0u8; 64])).await;
+            let read = time::timeout(Duration::from_secs(5), client.read(&mut [0u8; 64])).await;
             matches!(read, Ok(Ok(0) | Err(_)))
         };
         let mut mallory = Vec::new();
@@ -1446,7 +1514,7 @@ mod tests {
                 break;
             }
             c.close().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            time::sleep(Duration::from_millis(50)).await;
         }
         let (c, relay) = again.expect("no relay after one was released");
         for r in [relay, kept] {

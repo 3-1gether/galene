@@ -3,17 +3,24 @@
 
 use std::net::IpAddr;
 
+use axum::body::{self, Bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use galene_config::token::Stateful;
-use galene_config::{Description, Error, JsonObject, NotAuthorised, Password, UserDescription};
+use galene_config::token::{self, Stateful};
+use galene_config::{
+    Description, Error, JsonObject, NotAuthorised, Password, Tagged, UserDescription, UserRef,
+    throttle,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::task;
 
-use crate::config::{Creds, conf, store, tokens};
-use crate::precondition;
-use crate::web::{basic_auth, bearer, origin_allowed, sender};
+use crate::config::{self, ClientCredentials};
+#[cfg(all(test, feature = "admin-api"))]
+use crate::config::{store, tokens}; // Galène's test calls them bare
+use crate::web::{self, Origins};
+use crate::{precondition, protocol, stats};
 
 const MAX_MESSAGE: usize = 1024 * 1024;
 
@@ -30,14 +37,14 @@ fn not_found() -> Response {
 /// httpError in Go.
 fn http_error(e: Error) -> Response {
     match e {
-        Error::NotFound => crate::web::not_found(),
+        Error::NotFound => web::not_found(),
         Error::UnknownPermission => plain(StatusCode::BAD_REQUEST, "unknown permission"),
         Error::NotAuthorised(_) => {
             log::info!("HTTP server error: {e}");
             plain(StatusCode::UNAUTHORIZED, "not authorised")
         }
         Error::TagMismatch => plain(StatusCode::PRECONDITION_FAILED, "precondition failed"),
-        e => {
+        e @ (Error::UsernameRequired | Error::Io(_) | Error::Json(_) | Error::Other(_) | _) => {
             log::info!("HTTP server error: {e}");
             plain(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
         }
@@ -62,8 +69,17 @@ fn fail_authentication() -> Response {
         .into_response()
 }
 
-/// globalAdminMatch in Go: a user in config.json with the admin permission. Wrong passwords
-/// count for everyone.
+/// Whether `username` and `password` are a global administrator's (globalAdminMatch in Go): a
+/// user of `config.json` with the `admin` permission.
+///
+/// Wrong passwords count for everyone ([`galene_config::throttle`]), and hashing a password
+/// blocks the thread for a while.
+///
+/// # Errors
+///
+/// If `config.json` can't be read ([`Error::NotFound`] if there is none), if the user's password
+/// entry is malformed, and while the account waits after wrong passwords
+/// ([`NotAuthorised::BadPassword`]).
 pub fn global_admin_match(username: &str, password: &str) -> Result<bool, Error> {
     global_admin_match_from(username, password, None)
 }
@@ -74,27 +90,27 @@ fn global_admin_match_from(
     password: &str,
     sender: Option<IpAddr>,
 ) -> Result<bool, Error> {
-    let conf = store().configuration()?;
+    let conf = config::store().configuration()?;
     let Some(u) = conf.users.get(username) else {
         return Ok(false);
     };
     Ok(
-        galene_config::throttle::matches("", username, &u.password, password, sender)?
+        throttle::matches("", username, &u.password, password, sender)?
             && u.permissions.permissions(None).iter().any(|p| p == "admin"),
     )
 }
 
 /// checkGlobalAdminToken in Go.
 fn global_admin_token(tok: &str) -> bool {
-    let Ok(t) = galene_config::token::parse(tok, &[], &tokens()) else {
+    let Ok(t) = token::parse(tok, &[], &config::tokens()) else {
         return false;
     };
-    t.check(&conf().canonical_host, "")
-        .is_ok_and(|(_, perms)| perms.iter().any(|p| p == "admin"))
+    t.grant(&config::configuration().canonical_host, "")
+        .is_ok_and(|grant| grant.permissions.iter().any(|p| p == "admin"))
 }
 
 /// isAdminOrExplicitPassword in Go.
-fn is_admin_or_explicit_password(group: &str, user: &str, creds: &Creds) -> bool {
+fn is_admin_or_explicit_password(group: &str, user: &str, creds: &ClientCredentials) -> bool {
     if let Some(u) = &creds.username {
         match global_admin_match_from(u, &creds.password, creds.sender) {
             Ok(true) => return true,
@@ -108,18 +124,23 @@ fn is_admin_or_explicit_password(group: &str, user: &str, creds: &Creds) -> bool
     if group.is_empty() {
         return !creds.token.is_empty() && global_admin_token(&creds.token);
     }
-    let Ok(desc) = store().get_description(group) else {
+    let Ok(desc) = config::store().description(group) else {
         return false;
     };
     if !user.is_empty()
         && let Some(u) = desc.users.as_ref().and_then(|us| us.get(user))
-        && galene_config::throttle::matches(group, user, &u.password, &creds.password, creds.sender)
+        && throttle::matches(group, user, &u.password, &creds.password, creds.sender)
             .unwrap_or(false)
     {
         return true;
     }
-    match desc.get_permission(group, creds, &conf().canonical_host, &tokens()) {
-        Ok((_, perms)) => perms.iter().any(|p| p == "admin"),
+    match desc.authenticate(
+        group,
+        creds,
+        &config::configuration().canonical_host,
+        &config::tokens(),
+    ) {
+        Ok(grant) => grant.permissions.iter().any(|p| p == "admin"),
         Err(Error::NotAuthorised(NotAuthorised::NoSuchUsername)) => false,
         Err(e) => {
             log::info!("Get permission ({group}): {e}");
@@ -128,22 +149,31 @@ fn is_admin_or_explicit_password(group: &str, user: &str, creds: &Creds) -> bool
     }
 }
 
-fn credentials(headers: &HeaderMap, sender: Option<IpAddr>) -> Creds {
-    let mut creds = Creds {
-        token: bearer(headers),
+fn credentials(headers: &HeaderMap, sender: Option<IpAddr>) -> ClientCredentials {
+    let mut creds = ClientCredentials {
+        token: web::bearer(headers),
         sender,
         ..Default::default()
     };
-    if let Some((u, p)) = basic_auth(headers) {
-        creds.username = Some(u);
-        creds.password = p;
+    if let Some(auth) = web::basic_auth(headers) {
+        creds.username = Some(auth.username);
+        creds.password = auth.password;
     }
     creds
 }
 
-/// Whether the request's credentials (`headers`) are an administrator's of `group`, or `user`'s;
-/// wrong passwords count against `sender` ([`crate::web::sender`]). Password hashing is slow; the
-/// check runs off the async threads, and the future needs nothing borrowed from the request.
+/// Checks that the request's credentials (`headers`) are an administrator's of `group`, or give
+/// the password of its user `user`.
+///
+/// A global administrator passes for any group; with an empty `group`, only one does, by
+/// password or token. Wrong passwords count against `sender` ([`crate::web::sender`]). Password
+/// hashing is slow: the check runs off the async threads, and the future needs nothing borrowed
+/// from the request.
+///
+/// # Errors
+///
+/// The future resolves to the response to send instead, `401 Unauthorized` with a Basic
+/// challenge, if the credentials don't pass.
 pub fn check_admin(
     headers: &HeaderMap,
     sender: Option<IpAddr>,
@@ -154,7 +184,7 @@ pub fn check_admin(
     let (group, user) = (group.to_owned(), user.to_owned());
     let check = move || is_admin_or_explicit_password(&group, &user, &creds);
     async move {
-        let ok = tokio::task::spawn_blocking(check).await.unwrap_or(false);
+        let ok = task::spawn_blocking(check).await.unwrap_or(false);
         if ok {
             Ok(())
         } else {
@@ -192,7 +222,7 @@ fn content_type_is(headers: &HeaderMap, want: &str) -> bool {
         .is_some_and(|t| t.eq_ignore_ascii_case(want))
 }
 
-async fn body_of(req: Request, ctype: &'static str) -> Result<axum::body::Bytes, Response> {
+async fn body_of(req: Request, ctype: &'static str) -> Result<Bytes, Response> {
     if !content_type_is(req.headers(), ctype) {
         return Err((
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -201,7 +231,7 @@ async fn body_of(req: Request, ctype: &'static str) -> Result<axum::body::Bytes,
         )
             .into_response());
     }
-    axum::body::to_bytes(req.into_body(), MAX_MESSAGE)
+    body::to_bytes(req.into_body(), MAX_MESSAGE)
         .await
         .map_err(|_| plain(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large"))
 }
@@ -218,7 +248,7 @@ async fn json_body<T: DeserializeOwned>(req: Request, ctype: &'static str) -> Re
     })
 }
 
-fn precondition(req: &Request, etag: &str) -> Result<(), Response> {
+fn check_precondition(req: &Request, etag: &str) -> Result<(), Response> {
     match precondition::check(req.method(), req.headers(), etag) {
         Some(code) => Err(code.into_response()),
         None => Ok(()),
@@ -256,7 +286,7 @@ fn split_path(p: &str) -> (&str, &str, &str) {
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(f)
+    task::spawn_blocking(f)
         .await
         .expect("blocking task panicked")
 }
@@ -280,13 +310,18 @@ fn decode_path(p: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Answers a request under `/galene-api/`: `/galene-api/v0/.stats`, and the groups, their users,
+/// passwords, keys and tokens under `/galene-api/v0/.groups/`, as Galène's API does.
+///
+/// Requests that change something are refused from the pages of origins that `config.json`
+/// doesn't allow (`allowAdminOrigin`), as a browser sends its cached Basic credentials with them.
 pub async fn handle(req: Request) -> Response {
     let headers = req.headers().clone();
     let path = decode_path(req.uri().path());
     // A browser sends the Basic credentials it has cached with any site's requests: changes only
     // from allowed origins (or no browser at all). Go doesn't check.
     let changes = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    let mut res = if changes && origin_allowed(&headers, true).is_none() {
+    let mut res = if changes && web::origin_allowed(&headers, Origins::Admin).is_none() {
         plain(StatusCode::FORBIDDEN, "origin not allowed")
     } else {
         match dispatch(&path, req).await {
@@ -295,7 +330,7 @@ pub async fn handle(req: Request) -> Response {
     };
     res.headers_mut()
         .append(header::VARY, HeaderValue::from_static("Origin"));
-    if let Some(Some(origin)) = origin_allowed(&headers, true)
+    if let Some(Some(origin)) = web::origin_allowed(&headers, Origins::Admin)
         && let Ok(v) = HeaderValue::from_str(&origin)
     {
         res.headers_mut()
@@ -320,11 +355,11 @@ async fn dispatch(path: &str, req: Request) -> Res {
             if let Some(r) = cors_preflight(&req, "HEAD, GET") {
                 return Ok(r);
             }
-            check_admin(req.headers(), sender(&req), "", "").await?;
+            check_admin(req.headers(), web::sender(&req), "", "").await?;
             if req.method() != Method::HEAD && req.method() != Method::GET {
                 return Err(method_not_allowed("HEAD, GET"));
             }
-            let stats = crate::stats::groups().await;
+            let stats = stats::groups().await;
             let mut res = send_json(req.method(), &stats, None);
             res.headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
@@ -342,23 +377,27 @@ async fn groups(path: &str, req: Request) -> Res {
         if let Some(r) = cors_preflight(&req, "HEAD, GET") {
             return Ok(r);
         }
-        check_admin(req.headers(), sender(&req), "", "").await?;
+        check_admin(req.headers(), web::sender(&req), "", "").await?;
         if req.method() != Method::HEAD && req.method() != Method::GET {
             return Err(method_not_allowed("HEAD, GET"));
         }
-        let names = blocking(|| store().description_names()).await;
+        let names = blocking(|| config::store().description_names()).await;
         return Ok(send_json(req.method(), &names, None));
     }
     match kind {
         ".users" => return users(&g, rest, req).await,
         ".empty-user" | ".wildcard-user" => {
-            let wildcard = kind == ".wildcard-user";
+            let entry = if kind == ".wildcard-user" {
+                Entry::Wildcard
+            } else {
+                Entry::Named(String::new())
+            };
             return match rest {
-                "" => user(&g, String::new(), wildcard, req).await,
-                "/.password" => password(&g, String::new(), wildcard, req).await,
+                "" => user(&g, entry, req).await,
+                "/.password" => password(&g, entry, req).await,
                 _ => {
-                    check_admin(req.headers(), sender(&req), &g, "").await?;
-                    Err(crate::web::not_found())
+                    check_admin(req.headers(), web::sender(&req), &g, "").await?;
+                    Err(web::not_found())
                 }
             };
         }
@@ -366,34 +405,34 @@ async fn groups(path: &str, req: Request) -> Res {
         ".tokens" => return token_handler(&g, rest, req).await,
         "" => {}
         _ => {
-            check_admin(req.headers(), sender(&req), &g, "").await?;
-            return Err(crate::web::not_found());
+            check_admin(req.headers(), web::sender(&req), &g, "").await?;
+            return Err(web::not_found());
         }
     }
 
     if let Some(r) = cors_preflight(&req, "HEAD, GET, PUT, DELETE") {
         return Ok(r);
     }
-    check_admin(req.headers(), sender(&req), &g, "").await?;
+    check_admin(req.headers(), web::sender(&req), &g, "").await?;
     let method = req.method().clone();
     if method == Method::HEAD || method == Method::GET {
         let gg = g.clone();
-        let (desc, etag) = blocking(move || store().get_sanitised_description(&gg))
+        let desc = blocking(move || config::store().sanitised_description(&gg))
             .await
             .map_err(http_error)?;
-        precondition(&req, &etag)?;
-        Ok(send_json(&method, &desc, Some(&etag)))
+        check_precondition(&req, &desc.etag)?;
+        Ok(send_json(&method, &desc.value, Some(&desc.etag)))
     } else if method == Method::PUT {
         let gg = g.clone();
-        let etag = match blocking(move || store().description_tag(&gg)).await {
+        let etag = match blocking(move || config::store().description_tag(&gg)).await {
             Ok(e) => e,
             Err(Error::NotFound) => String::new(),
             Err(e) => return Err(http_error(e)),
         };
-        precondition(&req, &etag)?;
+        check_precondition(&req, &etag)?;
         let desc: Description = json_body(req, "application/json").await?;
         let tag = etag.clone();
-        blocking(move || store().update_description(&g, &tag, &desc))
+        blocking(move || config::store().update_description(&g, &tag, &desc))
             .await
             .map_err(http_error)?;
         Ok(if etag.is_empty() {
@@ -404,11 +443,11 @@ async fn groups(path: &str, req: Request) -> Res {
         .into_response())
     } else if method == Method::DELETE {
         let gg = g.clone();
-        let etag = blocking(move || store().description_tag(&gg))
+        let etag = blocking(move || config::store().description_tag(&gg))
             .await
             .map_err(http_error)?;
-        precondition(&req, &etag)?;
-        blocking(move || store().delete_description(&g, &etag))
+        check_precondition(&req, &etag)?;
+        blocking(move || config::store().delete_description(&g, &etag))
             .await
             .map_err(http_error)?;
         Ok(StatusCode::NO_CONTENT.into_response())
@@ -425,53 +464,71 @@ async fn users(g: &str, path: &str, req: Request) -> Res {
         if let Some(r) = cors_preflight(&req, "HEAD, GET") {
             return Ok(r);
         }
-        check_admin(req.headers(), sender(&req), g, "").await?;
+        check_admin(req.headers(), web::sender(&req), g, "").await?;
         if req.method() != Method::HEAD && req.method() != Method::GET {
             return Err(method_not_allowed("HEAD, GET"));
         }
         let gg = g.to_owned();
-        let (users, etag) = blocking(move || store().get_users(&gg))
+        let users = blocking(move || config::store().users(&gg))
             .await
             .map_err(http_error)?;
-        precondition(&req, &etag)?;
-        return Ok(send_json(req.method(), &users, Some(&etag)));
+        check_precondition(&req, &users.etag)?;
+        return Ok(send_json(req.method(), &users.value, Some(&users.etag)));
     }
     let (first, kind, rest) = split_path(path);
     let name = first.strip_prefix('/').unwrap_or_default().to_owned();
     if !first.is_empty() && kind.is_empty() {
-        return user(g, name, false, req).await;
+        return user(g, Entry::Named(name), req).await;
     }
     if !first.is_empty() && kind == ".password" && rest.is_empty() {
-        return password(g, name, false, req).await;
+        return password(g, Entry::Named(name), req).await;
     }
-    check_admin(req.headers(), sender(&req), g, "").await?;
-    Err(crate::web::not_found())
+    check_admin(req.headers(), web::sender(&req), g, "").await?;
+    Err(web::not_found())
 }
 
-async fn user(g: &str, user: String, wildcard: bool, req: Request) -> Res {
+/// A user entry of a group, as a path names it.
+#[derive(Clone)]
+enum Entry {
+    /// The user of this name; `.empty-user` names the one with the empty name.
+    Named(String),
+    /// `.wildcard-user`.
+    Wildcard,
+}
+
+impl Entry {
+    fn user_ref(&self) -> UserRef<'_> {
+        match self {
+            Entry::Named(name) => UserRef::Named(name),
+            Entry::Wildcard => UserRef::Wildcard,
+        }
+    }
+}
+
+async fn user(g: &str, entry: Entry, req: Request) -> Res {
     if let Some(r) = cors_preflight(&req, "HEAD, GET, PUT, DELETE") {
         return Ok(r);
     }
-    check_admin(req.headers(), sender(&req), g, "").await?;
+    check_admin(req.headers(), web::sender(&req), g, "").await?;
     let method = req.method().clone();
-    let (g, u) = (g.to_owned(), user);
+    let (g, u) = (g.to_owned(), entry);
     if method == Method::HEAD || method == Method::GET {
-        let (desc, etag) = blocking(move || store().get_sanitised_user(&g, &u, wildcard))
+        let desc = blocking(move || config::store().sanitised_user(&g, u.user_ref()))
             .await
             .map_err(http_error)?;
-        precondition(&req, &etag)?;
-        Ok(send_json(&method, &desc, Some(&etag)))
+        check_precondition(&req, &desc.etag)?;
+        Ok(send_json(&method, &desc.value, Some(&desc.etag)))
     } else if method == Method::PUT {
         let (gg, uu) = (g.clone(), u.clone());
-        let etag = match blocking(move || store().get_user_tag(&gg, &uu, wildcard)).await {
+        let etag = match blocking(move || config::store().user_tag(&gg, uu.user_ref())).await {
             Ok(e) => e,
             Err(Error::NotFound) => String::new(),
             Err(e) => return Err(http_error(e)),
         };
-        precondition(&req, &etag)?;
+        check_precondition(&req, &etag)?;
         let desc: UserDescription = json_body(req, "application/json").await?;
         let tag = etag.clone();
-        blocking(move || store().update_user(&g, &u, wildcard, &tag, &desc))
+        blocking(move || config::store().set_user(&g, u.user_ref(), &tag, &desc))
             .await
             .map_err(http_error)?;
         Ok(if etag.is_empty() {
@@ -482,11 +539,11 @@ async fn user(g: &str, user: String, wildcard: bool, req: Request) -> Res {
         .into_response())
     } else if method == Method::DELETE {
         let (gg, uu) = (g.clone(), u.clone());
-        let etag = blocking(move || store().get_user_tag(&gg, &uu, wildcard))
+        let etag = blocking(move || config::store().user_tag(&gg, uu.user_ref()))
             .await
             .map_err(http_error)?;
-        precondition(&req, &etag)?;
-        blocking(move || store().delete_user(&g, &u, wildcard, &etag))
+        check_precondition(&req, &etag)?;
+        blocking(move || config::store().delete_user(&g, u.user_ref(), &etag))
             .await
             .map_err(http_error)?;
         Ok(StatusCode::NO_CONTENT.into_response())
@@ -495,16 +552,19 @@ async fn user(g: &str, user: String, wildcard: bool, req: Request) -> Res {
     }
 }
 
-async fn password(g: &str, user: String, wildcard: bool, req: Request) -> Res {
+async fn password(g: &str, entry: Entry, req: Request) -> Res {
     if let Some(r) = cors_preflight(&req, "PUT, POST, DELETE") {
         return Ok(r);
     }
     // Users may change their own password if they log in with it.
     check_admin(
         req.headers(),
-        sender(&req),
+        web::sender(&req),
         g,
-        if wildcard { "" } else { &user },
+        match &entry {
+            Entry::Named(name) => name,
+            Entry::Wildcard => "",
+        },
     )
     .await?;
     let method = req.method().clone();
@@ -522,7 +582,7 @@ async fn password(g: &str, user: String, wildcard: bool, req: Request) -> Res {
         return Err(method_not_allowed("PUT, POST, DELETE"));
     };
     let g = g.to_owned();
-    blocking(move || store().set_user_password(&g, &user, wildcard, pw))
+    blocking(move || config::store().set_password(&g, entry.user_ref(), pw))
         .await
         .map_err(http_error)?;
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -537,15 +597,15 @@ async fn keys(g: &str, req: Request) -> Res {
     if let Some(r) = cors_preflight(&req, "PUT, DELETE") {
         return Ok(r);
     }
-    check_admin(req.headers(), sender(&req), g, "").await?;
+    check_admin(req.headers(), web::sender(&req), g, "").await?;
     let g = g.to_owned();
     if req.method() == Method::PUT {
         let set: JwkSet = json_body(req, "application/jwk-set+json").await?;
-        blocking(move || store().set_keys(&g, Some(set.keys)))
+        blocking(move || config::store().set_keys(&g, Some(set.keys)))
             .await
             .map_err(http_error)?;
     } else if req.method() == Method::DELETE {
-        blocking(move || store().set_keys(&g, None))
+        blocking(move || config::store().set_keys(&g, None))
             .await
             .map_err(http_error)?;
     } else {
@@ -561,10 +621,10 @@ async fn token_handler(g: &str, path: &str, req: Request) -> Res {
     if let Some(r) = cors_preflight(&req, "HEAD, GET, POST, PUT, DELETE") {
         return Ok(r);
     }
-    check_admin(req.headers(), sender(&req), g, "").await?;
+    check_admin(req.headers(), web::sender(&req), g, "").await?;
     if !g.is_empty() {
         let gg = g.to_owned();
-        blocking(move || store().get_description(&gg))
+        blocking(move || config::store().description(&gg))
             .await
             .map_err(http_error)?;
     }
@@ -572,18 +632,18 @@ async fn token_handler(g: &str, path: &str, req: Request) -> Res {
     let g = g.to_owned();
     if path == "/" {
         if method == Method::HEAD || method == Method::GET {
-            let (list, etag) = tokens().list(&g).map_err(http_error)?;
-            let names: Vec<&str> = list.iter().map(|t| t.token.as_str()).collect();
-            return Ok(send_json(&method, &names, Some(&etag)));
+            let list = config::tokens().group_tokens(&g).map_err(http_error)?;
+            let names: Vec<&str> = list.value.iter().map(|t| t.token.as_str()).collect();
+            return Ok(send_json(&method, &names, Some(&list.etag)));
         }
         if method == Method::POST {
             let mut t: Stateful = json_body(req, "application/json").await?;
             if !t.token.is_empty() || !t.group.is_empty() {
                 return Err(plain(StatusCode::BAD_REQUEST, "overspecified token"));
             }
-            t.token = crate::protocol::random_id();
+            t.token = protocol::random_id();
             t.group = g;
-            let new = tokens().update(t, "").map_err(http_error)?;
+            let new = config::tokens().update(t, "").map_err(http_error)?;
             return Ok((StatusCode::CREATED, [(header::LOCATION, new.token)]).into_response());
         }
         return Err(method_not_allowed("HEAD, GET, POST"));
@@ -592,7 +652,9 @@ async fn token_handler(g: &str, path: &str, req: Request) -> Res {
         return Err(not_found());
     };
     if method == Method::HEAD || method == Method::GET {
-        let (old, etag) = tokens().get(t).map_err(http_error)?;
+        let Tagged {
+            value: old, etag, ..
+        } = config::tokens().token(t).map_err(http_error)?;
         if old.group != g {
             return Err(not_found());
         }
@@ -601,11 +663,11 @@ async fn token_handler(g: &str, path: &str, req: Request) -> Res {
             group: String::new(),
             ..old
         };
-        precondition(&req, &etag)?;
+        check_precondition(&req, &etag)?;
         Ok(send_json(&method, &tok, Some(&etag)))
     } else if method == Method::PUT {
-        let (old_group, etag) = match tokens().get(t) {
-            Ok((old, etag)) => (Some(old.group), etag),
+        let (old_group, etag) = match config::tokens().token(t) {
+            Ok(old) => (Some(old.value.group), old.etag),
             Err(Error::NotFound) => (None, String::new()),
             Err(e) => return Err(http_error(e)),
         };
@@ -615,7 +677,7 @@ async fn token_handler(g: &str, path: &str, req: Request) -> Res {
                 "token exists in different group",
             ));
         }
-        precondition(&req, &etag)?;
+        check_precondition(&req, &etag)?;
         let t = t.to_owned();
         let mut new: Stateful = json_body(req, "application/json").await?;
         if !new.group.is_empty() || !new.token.is_empty() {
@@ -623,7 +685,7 @@ async fn token_handler(g: &str, path: &str, req: Request) -> Res {
         }
         new.group = g;
         new.token = t;
-        tokens().update(new, &etag).map_err(http_error)?;
+        config::tokens().update(new, &etag).map_err(http_error)?;
         Ok(if etag.is_empty() {
             StatusCode::CREATED
         } else {
@@ -631,12 +693,14 @@ async fn token_handler(g: &str, path: &str, req: Request) -> Res {
         }
         .into_response())
     } else if method == Method::DELETE {
-        let (old, etag) = tokens().get(t).map_err(http_error)?;
+        let Tagged {
+            value: old, etag, ..
+        } = config::tokens().token(t).map_err(http_error)?;
         if old.group != g {
             return Err(not_found());
         }
-        precondition(&req, &etag)?;
-        tokens().delete(t, &etag).map_err(http_error)?;
+        check_precondition(&req, &etag)?;
+        config::tokens().delete(t, &etag).map_err(http_error)?;
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {
         Err(method_not_allowed("HEAD, GET, PUT, DELETE"))
@@ -671,4 +735,14 @@ mod tests {
 #[cfg(test)]
 #[cfg(feature = "admin-api")] // through the router's /galene-api/
 #[path = "../../../tests/galene/webserver/api_test.rs"]
+#[expect(
+    clippy::absolute_paths,
+    clippy::doc_markdown,
+    clippy::redundant_closure_for_method_calls,
+    reason = "Galène's test, kept as ported"
+)]
+#[expect(
+    deprecated,
+    reason = "Galène's test calls get_description and list, as Go's GetDescription and List"
+)]
 mod galene_api_test;

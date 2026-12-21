@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -10,18 +10,22 @@ use parking_lot::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::{Error, go_json, is_false, make_etag, read_with_metadata};
+use crate::{Error, Grant, Tagged, files, json};
 
 /// A stateful token, one line of `tokens.jsonl`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "Galène's token format; other crates build it with struct update syntax"
+)]
 pub struct Stateful {
     /// The token itself.
     pub token: String,
     /// The group the token grants access to.
     pub group: String,
     /// Whether the token also grants access to subgroups.
-    #[serde(rename = "includeSubgroups", skip_serializing_if = "is_false")]
+    #[serde(rename = "includeSubgroups", skip_serializing_if = "json::is_false")]
     pub include_subgroups: bool,
     /// The username imposed by the token; if `None`, the client chooses.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -69,8 +73,14 @@ impl Stateful {
     }
 
     /// Checks that the token is valid now for `group` (`host` is unused) and
-    /// returns its username (empty if none) and permissions.
-    pub fn check(&self, _host: &str, group: &str) -> Result<(String, Vec<String>), Error> {
+    /// returns what it grants: its username (empty if none) and permissions.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Other`] if the token isn't for `group` (nor for a parent of
+    /// it, with `include_subgroups`), has no expiry or has expired, or isn't
+    /// valid yet (`not_before`).
+    pub fn grant(&self, _host: &str, group: &str) -> Result<Grant, Error> {
         if !self.matches(group) {
             return Err(Error::other("token for bad group"));
         }
@@ -81,11 +91,25 @@ impl Stateful {
         if self.not_before.is_some_and(|nb| now < nb) {
             return Err(Error::other("token is in the future"));
         }
-        let user = self.username.clone().unwrap_or_default();
-        Ok((user, self.permissions.clone().unwrap_or_default()))
+        Ok(Grant {
+            username: self.username.clone().unwrap_or_default(),
+            permissions: self.permissions.clone().unwrap_or_default(),
+        })
+    }
+
+    /// Checks that the token is valid now for `group` (`host` is unused) and
+    /// returns its username (empty if none) and permissions.
+    ///
+    /// # Errors
+    ///
+    /// As [`Stateful::grant`].
+    #[deprecated(since = "0.4.0", note = "use `grant`, whose fields are named")]
+    pub fn check(&self, host: &str, group: &str) -> Result<(String, Vec<String>), Error> {
+        self.grant(host, group).map(|g| (g.username, g.permissions))
     }
 
     /// Whether the client must supply a username.
+    #[must_use]
     pub fn needs_username(&self) -> bool {
         self.username.is_none()
     }
@@ -100,7 +124,13 @@ struct State {
 }
 
 /// The set of stateful tokens, kept in sync with a JSONL file (normally
-/// `data/var/tokens.jsonl`).  Shareable between threads.
+/// `data/var/tokens.jsonl`).
+///
+/// Shareable between threads: each call takes the store's lock for as long as
+/// it reads or writes the file, which it re-reads when its size or time has
+/// changed. A missing file is an empty store. Changes are conditional on the
+/// store's ETag, which changes with the file. See [`token::parse()`](crate::token::parse())
+/// for an example.
 pub struct TokenStore {
     state: Mutex<State>,
 }
@@ -108,6 +138,7 @@ pub struct TokenStore {
 impl TokenStore {
     /// A store backed by `path`; with `None`, there are no stateful tokens
     /// and updates fail.
+    #[must_use]
     pub fn new(path: Option<PathBuf>) -> Self {
         TokenStore {
             state: Mutex::new(State {
@@ -121,16 +152,45 @@ impl TokenStore {
         self.state.lock()
     }
 
-    /// Fetches a token and the store's ETag; [`Error::NotFound`] if absent.
-    pub fn get(&self, token: &str) -> Result<(Stateful, String), Error> {
+    /// Fetches a token, with the store's ETag.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if the store has no such token, and
+    /// [`Error::Io`] or [`Error::Json`] if the token file can't be read or a
+    /// line of it isn't a token.
+    pub fn token(&self, token: &str) -> Result<Tagged<Stateful>, Error> {
         let mut st = self.lock();
         let etag = st.load()?;
         let t = st.tokens.get(token).ok_or(Error::NotFound)?;
-        Ok((t.clone(), etag))
+        Ok(Tagged {
+            value: t.clone(),
+            etag,
+        })
+    }
+
+    /// Fetches a token and the store's ETag.
+    ///
+    /// # Errors
+    ///
+    /// As [`TokenStore::token`].
+    #[deprecated(since = "0.4.0", note = "use `token`, whose fields are named")]
+    pub fn get(&self, token: &str) -> Result<(Stateful, String), Error> {
+        self.token(token).map(|t| (t.value, t.etag))
     }
 
     /// Adds or replaces a token.  A new token requires an empty `etag`; an
-    /// existing one requires the store's current ETag.
+    /// existing one requires the store's current ETag.  Returns the token as
+    /// stored.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::TagMismatch`] if `etag` isn't the store's current ETag for
+    ///   a token it has, or isn't empty for a new one.
+    /// - For a store made without a file: [`Error::NotFound`], or
+    ///   [`Error::TagMismatch`] with an `etag`.
+    /// - [`Error::Io`] or [`Error::Json`] if the token file can't be read or a
+    ///   line of it isn't a token, and [`Error::Io`] if it can't be written.
     pub fn update(&self, token: Stateful, etag: &str) -> Result<Stateful, Error> {
         let mut st = self.lock();
         if st.path.is_none() {
@@ -159,6 +219,14 @@ impl TokenStore {
     }
 
     /// Deletes a token if the store matches `etag`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if there is no such token (or no file),
+    /// [`Error::TagMismatch`] if `etag` isn't the store's current ETag, and
+    /// [`Error::Io`] or [`Error::Json`] if the token file can't be read or a
+    /// line of it isn't a token; [`Error::Io`] if it can't be
+    /// written.
     pub fn delete(&self, token: &str, etag: &str) -> Result<(), Error> {
         let mut st = self.lock();
         if st.path.is_none() {
@@ -180,21 +248,56 @@ impl TokenStore {
     }
 
     /// The tokens for `group` (exactly), sorted by expiry (tokens without
+    /// expiry first), with the store's ETag (empty if there is no file).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] or [`Error::Json`] if the token file can't be read or a
+    /// line of it isn't a token.
+    pub fn group_tokens(&self, group: &str) -> Result<Tagged<Vec<Stateful>>, Error> {
+        let mut st = self.lock();
+        let etag = st.load()?;
+        Ok(Tagged {
+            value: st.sorted(Some(group)),
+            etag,
+        })
+    }
+
+    /// The tokens for `group` (exactly), sorted by expiry (tokens without
     /// expiry first), and the store's ETag (empty if there is no file).
+    ///
+    /// # Errors
+    ///
+    /// As [`TokenStore::group_tokens`].
+    #[deprecated(since = "0.4.0", note = "use `group_tokens`, whose fields are named")]
     pub fn list(&self, group: &str) -> Result<(Vec<Stateful>, String), Error> {
-        let mut st = self.lock();
-        let etag = st.load()?;
-        Ok((st.sorted(Some(group)), etag))
+        self.group_tokens(group).map(|t| (t.value, t.etag))
     }
 
-    /// Every token, of every group, and the store's ETag.
-    pub fn all(&self) -> Result<(Vec<Stateful>, String), Error> {
+    /// Every token, of every group, sorted as [`TokenStore::group_tokens`]
+    /// sorts them, with the store's ETag.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] or [`Error::Json`] if the token file can't be read or a
+    /// line of it isn't a token.
+    pub fn all(&self) -> Result<Tagged<Vec<Stateful>>, Error> {
         let mut st = self.lock();
         let etag = st.load()?;
-        Ok((st.sorted(None), etag))
+        Ok(Tagged {
+            value: st.sorted(None),
+            etag,
+        })
     }
 
-    /// Removes tokens that expired more than a week ago.
+    /// Removes tokens that expired more than a week ago; the server calls it
+    /// periodically.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] or [`Error::Json`] if the token file can't be read or a
+    /// line of it isn't a token, and
+    /// [`Error::Io`] if it can't be rewritten.
     pub fn expire(&self) -> Result<(), Error> {
         let mut st = self.lock();
         st.load()?;
@@ -218,7 +321,7 @@ impl State {
 
     fn etag(&self) -> String {
         self.mod_time
-            .map(|t| make_etag(self.file_size, t))
+            .map(|t| files::make_etag(self.file_size, t))
             .unwrap_or_default()
     }
 
@@ -256,7 +359,7 @@ impl State {
         {
             return Ok(self.etag());
         }
-        let r = File::open(&path).and_then(read_with_metadata);
+        let r = File::open(&path).and_then(files::read_with_metadata);
         let (data, meta) = match r {
             Ok(r) => r,
             Err(e) => {
@@ -302,15 +405,17 @@ impl State {
 
     /// Appends a new token to the file.
     fn add(&mut self, token: Stateful) -> Result<Stateful, Error> {
+        use std::io::Write;
+
         let path = self.path.clone().ok_or(Error::NotFound)?;
         if let Some(dir) = path.parent() {
-            crate::create_private_dir(dir)?;
+            files::create_private_dir(dir)?;
         }
-        let mut f = crate::private_options()
+        let mut f = files::private_options()
             .create(true)
             .append(true)
             .open(&path)?;
-        f.write_all(&go_json(&token)?)?;
+        f.write_all(&json::go_json(&token)?)?;
         self.tokens.insert(token.token.clone(), token.clone());
         self.set_metadata(f.metadata());
         Ok(token)
@@ -327,9 +432,9 @@ impl State {
         }
         let mut data = Vec::new();
         for t in self.sorted(None) {
-            data.extend(go_json(&t)?);
+            data.extend(json::go_json(&t)?);
         }
-        crate::write_atomic(&path, "tokens", "", &data)?;
+        files::write_atomic(&path, "tokens", "", &data)?;
         self.set_metadata(fs::metadata(&path));
         Ok(())
     }
@@ -338,7 +443,9 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use time::Duration;
+    use time::format_description::well_known::Rfc3339;
 
     fn tok(
         token: &str,
@@ -391,8 +498,11 @@ mod tests {
             (&token7, "", "user"),
         ] {
             assert_eq!(
-                t.check("", g).unwrap(),
-                (u.to_string(), perms.clone()),
+                t.grant("", g).unwrap(),
+                Grant {
+                    username: u.to_string(),
+                    permissions: perms.clone()
+                },
                 "{t:?} {g}"
             );
         }
@@ -404,13 +514,13 @@ mod tests {
             (&token6, ""),
             (&token6, "group"),
         ] {
-            assert!(t.check("", g).is_err(), "{t:?} {g}");
+            assert!(t.grant("", g).is_err(), "{t:?} {g}");
         }
         assert!(token2.needs_username());
         assert!(!token1.needs_username());
     }
 
-    fn read_file(path: &std::path::Path) -> Vec<Stateful> {
+    fn read_file(path: &Path) -> Vec<Stateful> {
         let data = fs::read(path).unwrap();
         let mut v: Vec<Stateful> = serde_json::Deserializer::from_slice(&data)
             .into_iter()
@@ -460,7 +570,7 @@ mod tests {
         s.lock().load().unwrap();
         assert_eq!(in_memory(&s), tokens);
 
-        let (t1, etag) = s.get("tok2").unwrap();
+        let Tagged { value: t1, etag } = s.token("tok2").unwrap();
         let t2 = Stateful {
             expires: Some(future),
             ..t1
@@ -475,12 +585,12 @@ mod tests {
         assert_eq!(in_memory(&s), tokens);
         assert_eq!(read_file(&path), tokens);
 
-        let (list, etag) = s.list("test").unwrap();
+        let Tagged { value: list, etag } = s.group_tokens("test").unwrap();
         assert_eq!(
             list.iter().map(|t| t.token.as_str()).collect::<Vec<_>>(),
             ["tok3", "tok1", "tok2"]
         );
-        assert!(s.list("other").unwrap().0.is_empty());
+        assert!(s.group_tokens("other").unwrap().value.is_empty());
 
         assert!(matches!(
             s.delete("tok1", "\"bad\""),
@@ -488,16 +598,16 @@ mod tests {
         ));
         assert!(matches!(s.delete("nope", &etag), Err(Error::NotFound)));
         s.delete("tok1", &etag).unwrap();
-        assert!(matches!(s.get("tok1"), Err(Error::NotFound)));
+        assert!(matches!(s.token("tok1"), Err(Error::NotFound)));
 
         s.lock().tokens.clear();
         s.lock().rewrite().unwrap();
         assert!(!path.exists());
-        assert_eq!(s.list("test").unwrap(), (vec![], String::new()));
+        assert_eq!(s.group_tokens("test").unwrap(), Tagged::default());
     }
 
     fn rfc3339(s: &str) -> OffsetDateTime {
-        OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).unwrap()
+        OffsetDateTime::parse(s, &Rfc3339).unwrap()
     }
 
     #[test]
@@ -523,7 +633,7 @@ mod tests {
             "{\"token\":\"x\",\"group\":\"\",\"includeSubgroups\":true,\"username\":\"u\",\"permissions\":[\"op\"],\"not-before\":\"2024-01-01T00:00:00.123456789Z\",\"issuedBy\":\"me\",\"extra\":1}\n",
         )
         .unwrap();
-        let (x, _) = s.get("x").unwrap();
+        let x = s.token("x").unwrap().value;
         assert!(x.include_subgroups && x.not_before.is_some());
         assert_eq!(x.issued_by.as_deref(), Some("me"));
 
@@ -536,7 +646,7 @@ mod tests {
             disabled.update(t, "\"x\""),
             Err(Error::TagMismatch)
         ));
-        assert!(matches!(disabled.get("x"), Err(Error::NotFound)));
+        assert!(matches!(disabled.token("x"), Err(Error::NotFound)));
     }
 
     #[test]
@@ -573,12 +683,21 @@ mod tests {
         );
         s.update(a.clone(), "").unwrap();
         s.update(b.clone(), "").unwrap();
-        assert_eq!(s.all().unwrap().0, vec![a.clone(), b]);
-        assert_eq!(s.list("one").unwrap().0, vec![a]);
+        assert_eq!(s.all().unwrap().value, vec![a.clone(), b]);
+        assert_eq!(s.group_tokens("one").unwrap().value, vec![a]);
     }
 }
 
 #[cfg(test)]
 #[path = "../../../../tests/galene/token/stateful_test.rs"]
 #[allow(clippy::needless_bool, reason = "mirrors Go's `equal` literally")]
+#[expect(
+    clippy::redundant_clone,
+    clippy::single_char_lifetime_names,
+    reason = "Galène's test, kept as ported"
+)]
+#[expect(
+    deprecated,
+    reason = "Galène's test uses get, list and check, which return tuples"
+)]
 mod galene_stateful_test;

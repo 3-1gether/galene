@@ -22,6 +22,7 @@ fn scan_etag(s: &str) -> Option<(&str, &str)> {
 
 /// Whether `etag` matches an If-Match / If-None-Match value; an empty etag is a
 /// nonexistent object.
+#[must_use]
 pub fn etag_match(etag: &str, header: &str) -> bool {
     if header.is_empty() {
         return false;

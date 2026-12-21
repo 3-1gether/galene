@@ -1,15 +1,34 @@
-//! Codec-specific packet inspection and rewriting (Galène `codecs`):
-//! keyframe detection, keyframe dimensions, VP8/VP9 payload-descriptor
+//! Codec-specific packet inspection and rewriting (Galène's `codecs`).
+//!
+//! Keyframe detection, keyframe dimensions, VP8/VP9 payload-descriptor
 //! flags used for SVC/temporal-layer dropping, and seqno/picture-id
 //! rewriting.
 //!
 //! `codec` arguments are MIME types such as `"video/VP8"`, compared
 //! case-insensitively.  Unknown codecs are not an error.
+//!
+//! # Examples
+//!
+//! ```
+//! use galene_rtputil::codecs::{self, Header};
+//!
+//! // A VP8 payload descriptor (the start of partition 0), then the start of a 640x480 keyframe.
+//! let payload = [0x10, 0x00, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02, 0xe0, 0x01];
+//! assert_eq!(codecs::keyframe("video/VP8", &payload), Some(true));
+//! let size = codecs::keyframe_dimensions("video/VP8", &payload).ok_or("no dimensions")?;
+//! assert_eq!((size.width, size.height), (640, 480));
+//!
+//! let flags = codecs::payload_flags("video/VP8", Header { seqno: 7, marker: false }, &payload)?;
+//! assert!(flags.start && flags.keyframe && !flags.end);
+//! assert_eq!(codecs::keyframe("audio/opus", &payload), None, "not known for this codec");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
-use std::fmt;
+use std::{error, fmt};
 
 /// Error returned for packets that cannot be parsed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// The packet is shorter than its headers claim.
     Truncated,
@@ -27,7 +46,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl error::Error for Error {}
 
 use Error::{Invalid, Truncated};
 
@@ -67,14 +86,14 @@ fn rtp_payload(buf: &[u8]) -> Result<&[u8], Error> {
 }
 
 /// The parts of a VP8 payload descriptor (RFC 7741) that we use.
-struct Vp8<'a> {
+struct Vp8<'payload> {
     n: bool,
     s: bool,
     partition: u8,
     picture_id: u16,
     tid: u8,
     y: bool,
-    payload: &'a [u8],
+    payload: &'payload [u8],
 }
 
 fn parse_vp8(p: &[u8]) -> Result<Vp8<'_>, Error> {
@@ -121,7 +140,7 @@ fn parse_vp8(p: &[u8]) -> Result<Vp8<'_>, Error> {
 }
 
 /// The parts of a VP9 payload descriptor (RFC 9628) that we use.
-struct Vp9<'a> {
+struct Vp9<'payload> {
     p: bool,
     b: bool,
     e: bool,
@@ -132,7 +151,7 @@ struct Vp9<'a> {
     /// Largest width and height in the scalability structure, if any.
     width: u16,
     height: u16,
-    payload: &'a [u8],
+    payload: &'payload [u8],
 }
 
 fn parse_vp9(p: &[u8]) -> Result<Vp9<'_>, Error> {
@@ -237,12 +256,10 @@ fn vp9_keyframe(payload: &[u8]) -> Option<bool> {
     })
 }
 
-/// Splits the next OBU off an AV1 aggregation payload.  Returns the OBU,
-/// the number of bytes consumed and whether the OBU is truncated.
-fn get_obu(data: &[u8], last: bool) -> (&[u8], usize, bool) {
-    if last {
-        return (data, data.len(), false);
-    }
+/// Splits the next OBU, preceded by its length, off an AV1 aggregation
+/// payload.  Returns the OBU, the number of bytes consumed and whether the
+/// OBU is truncated.
+fn split_obu(data: &[u8]) -> (&[u8], usize, bool) {
     let (mut offset, mut length) = (0, 0usize);
     loop {
         if data.len() <= offset {
@@ -276,7 +293,13 @@ fn av1_keyframe(p: &[u8]) -> Option<bool> {
     let mut offset = 1;
     let mut i = 0;
     loop {
-        let (obu, length, truncated) = get_obu(p.get(offset..).unwrap_or(&[]), w == i + 1);
+        let rest = p.get(offset..).unwrap_or(&[]);
+        // The last of W OBUs has no length: it takes the rest.
+        let (obu, length, truncated) = if w == i + 1 {
+            (rest, rest.len(), false)
+        } else {
+            split_obu(rest)
+        };
         let tpe = (obu.first()? & 0x38) >> 3;
         if i == 0 {
             // OBU_SEQUENCE_HEADER
@@ -346,6 +369,7 @@ fn h264_keyframe(p: &[u8]) -> Option<bool> {
 /// `None` if this cannot be determined (unknown codec, malformed packet, or
 /// the information is in another packet).  Supports VP8, VP9, AV1 and
 /// H.264.
+#[must_use]
 pub fn keyframe(codec: &str, payload: &[u8]) -> Option<bool> {
     if is(codec, "video/vp8") {
         let vp8 = parse_vp8(payload).ok()?;
@@ -367,33 +391,48 @@ pub fn keyframe(codec: &str, payload: &[u8]) -> Option<bool> {
     }
 }
 
-/// Returns the `(width, height)` carried by an RTP payload, or `(0, 0)` if
-/// unknown.  For VP8 the payload must be the start of a keyframe; for VP9
-/// the dimensions come from the scalability structure.  Other codecs
-/// always yield `(0, 0)`.
-pub fn keyframe_dimensions(codec: &str, payload: &[u8]) -> (u32, u32) {
+/// A picture's size in pixels, as returned by [`keyframe_dimensions`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Dimensions {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+}
+
+/// Returns the dimensions carried by an RTP payload, or `None` if unknown.
+///
+/// For VP8 the payload must be the start of a keyframe; for VP9 the
+/// dimensions come from the scalability structure.  Other codecs always
+/// yield `None`.
+#[must_use]
+pub fn keyframe_dimensions(codec: &str, payload: &[u8]) -> Option<Dimensions> {
     if is(codec, "video/vp8") {
-        let Ok(vp8) = parse_vp8(payload) else {
-            return (0, 0);
-        };
-        let Some(b) = vp8.payload.get(6..10) else {
-            return (0, 0);
-        };
+        let vp8 = parse_vp8(payload).ok()?;
+        let b = vp8.payload.get(6..10)?;
         let raw = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        (raw & 0x3FFF, (raw >> 16) & 0x3FFF)
+        Some(Dimensions {
+            width: raw & 0x3FFF,
+            height: (raw >> 16) & 0x3FFF,
+        })
     } else if is(codec, "video/vp9") {
         match parse_vp9(payload) {
-            Ok(vp9) if vp9.v => (vp9.width.into(), vp9.height.into()),
-            _ => (0, 0),
+            Ok(vp9) if vp9.v => Some(Dimensions {
+                width: vp9.width.into(),
+                height: vp9.height.into(),
+            }),
+            _ => None,
         }
     } else {
-        (0, 0)
+        None
     }
 }
 
 /// Per-packet information used by the forwarding path to decide what to
 /// drop and how to rewrite.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Flags {
     /// RTP sequence number.
     pub seqno: u16,
@@ -423,34 +462,57 @@ pub struct Flags {
 
 /// Parses the flags of a whole RTP packet.  Only the seqno and marker are
 /// filled for codecs other than VP8 and VP9.
+///
+/// # Errors
+///
+/// [`Error::Truncated`] if the packet is shorter than its RTP header (or,
+/// for VP8 and VP9, its payload descriptor) says; [`Error::Invalid`] for a
+/// VP9 payload descriptor with too many spatial layers or reference
+/// indices.
 pub fn packet_flags(codec: &str, buf: &[u8]) -> Result<Flags, Error> {
     if buf.len() < 4 {
         return Err(Truncated);
     }
-    let seqno = u16::from_be_bytes([buf[2], buf[3]]);
-    let marker = buf[1] & 0x80 != 0;
+    let header = Header {
+        seqno: u16::from_be_bytes([buf[2], buf[3]]),
+        marker: buf[1] & 0x80 != 0,
+    };
     if is(codec, "video/vp8") || is(codec, "video/vp9") {
-        payload_flags(codec, seqno, marker, rtp_payload(buf)?)
+        payload_flags(codec, header, rtp_payload(buf)?)
     } else {
         Ok(Flags {
-            seqno,
-            marker,
+            seqno: header.seqno,
+            marker: header.marker,
             ..Flags::default()
         })
     }
 }
 
+/// The fields of an RTP packet's fixed header that [`payload_flags`] needs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "two fields of RFC 3550's fixed header, which won't change; callers build it"
+)]
+pub struct Header {
+    /// RTP sequence number.
+    pub seqno: u16,
+    /// RTP marker bit.
+    pub marker: bool,
+}
+
 /// [`packet_flags`] for a packet whose header is already parsed: `payload` is the RTP
 /// payload without padding.
-pub fn payload_flags(
-    codec: &str,
-    seqno: u16,
-    marker: bool,
-    payload: &[u8],
-) -> Result<Flags, Error> {
+///
+/// # Errors
+///
+/// For VP8 and VP9, [`Error::Truncated`] if the payload is shorter than its
+/// payload descriptor says, and [`Error::Invalid`] for a VP9 descriptor
+/// with too many spatial layers or reference indices.
+pub fn payload_flags(codec: &str, header: Header, payload: &[u8]) -> Result<Flags, Error> {
     let mut flags = Flags {
-        seqno,
-        marker,
+        seqno: header.seqno,
+        marker: header.marker,
         ..Flags::default()
     };
 
@@ -481,6 +543,16 @@ pub fn payload_flags(
 /// Rewrites a whole RTP packet in place: optionally sets the marker bit,
 /// sets the seqno and, for VP8 only, adds `delta` to the picture id
 /// (modulo its width).  The picture id is left alone when `delta` is 0.
+///
+/// # Errors
+///
+/// [`Error::Truncated`] if the packet is shorter than its RTP header (or,
+/// for VP8, its payload descriptor) says. The marker and seqno may have been
+/// written by then.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "Galène's signature: the ported tests call it with set_marker"
+)]
 pub fn rewrite_packet(
     codec: &str,
     data: &mut [u8],
@@ -715,8 +787,14 @@ mod tests {
     #[test]
     fn dimensions() {
         let payload = rtp_payload(VP9_KEYFRAME).unwrap();
-        assert_eq!(keyframe_dimensions("video/VP9", payload), (16, 16));
-        assert_eq!(keyframe_dimensions("video/h264", payload), (0, 0));
+        assert_eq!(
+            keyframe_dimensions("video/VP9", payload),
+            Some(Dimensions {
+                width: 16,
+                height: 16
+            })
+        );
+        assert_eq!(keyframe_dimensions("video/h264", payload), None);
     }
 
     #[test]

@@ -8,8 +8,35 @@
 //! malformed input.  The stateful types (`packetmap::Map`,
 //! `packetcache::Cache`, `estimator::Estimator`, `jitter::Estimator`) take
 //! `&self`, are `Send + Sync` and can be shared through an `Arc`.
+//!
+//! # Examples
+//!
+//! Forwarding a VP8 stream to a subscriber that gets the base temporal layer
+//! only: packets of the higher layer are dropped, and the others renumbered
+//! so that the subscriber sees no gap.
+//!
+//! ```
+//! use galene_rtputil::codecs::{self, Header};
+//! use galene_rtputil::packetmap::Map;
+//!
+//! let map = Map::default();
+//! let mut forwarded = vec![];
+//! for (seqno, tid) in [(100, 0), (101, 1), (102, 0), (103, 1)] {
+//!     // A VP8 payload descriptor with a temporal layer index (RFC 7741), then the frame.
+//!     let payload = [0x90, 0x20, tid << 6, 0x01];
+//!     let flags = codecs::payload_flags("video/VP8", Header { seqno, marker: true }, &payload)?;
+//!     if flags.tid > 0 && map.drop_packet(seqno, flags.pid) {
+//!         continue;
+//!     }
+//!     let (target, _pid_delta) = map.map(seqno, flags.pid).ok_or("can't be forwarded")?;
+//!     forwarded.push(target);
+//! }
+//! assert_eq!(forwarded, [100, 101]);
+//! // The subscriber's NACK for 101 is for the original 102.
+//! assert_eq!(map.reverse(101), Some((102, 0)));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 #![forbid(unsafe_code)]
-#![warn(missing_docs)]
 
 pub mod codecs;
 pub mod estimator;
@@ -17,38 +44,13 @@ pub mod jitter;
 pub mod packetcache;
 pub mod packetmap;
 pub mod rtptime;
-
-use std::cmp::Ordering;
-
-use parking_lot::{Mutex, MutexGuard};
-
-/// Compares two sequence numbers modulo 2^16.
-fn compare(s1: u16, s2: u16) -> Ordering {
-    if s1 == s2 {
-        Ordering::Equal
-    } else if s2.wrapping_sub(s1) & 0x8000 != 0 {
-        Ordering::Greater
-    } else {
-        Ordering::Less
-    }
-}
-
-/// Locks a mutex, as the ported tests do too.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock()
-}
+mod seqno;
+#[cfg(test)]
+mod testing;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn compare_wraps() {
-        assert_eq!(compare(1, 1), Ordering::Equal);
-        assert_eq!(compare(1, 2), Ordering::Less);
-        assert_eq!(compare(0xFFFF, 0), Ordering::Less);
-        assert_eq!(compare(0, 0xFFFF), Ordering::Greater);
-    }
 
     #[test]
     fn shareable() {

@@ -3,31 +3,127 @@ members = ["crates/config", "crates/diskwriter", "crates/galene", "crates/galene
 resolver = "3"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/3-1gether/galene"
 
 [workspace.dependencies]
-galene-config = { path = "crates/config", version = "0.3.0" }
-galene-diskwriter = { path = "crates/diskwriter", version = "0.3.0" }
-galene-ice = { path = "crates/ice", version = "0.3.0" }
-galene-rtputil = { path = "crates/rtputil", version = "0.3.0" }
+galene-config = { path = "crates/config", version = "0.4.0" }
+galene-diskwriter = { path = "crates/diskwriter", version = "0.4.0" }
+galene-ice = { path = "crates/ice", version = "0.4.0" }
+galene-rtputil = { path = "crates/rtputil", version = "0.4.0" }
 jiff = "1.1.1"
 parking_lot = "0.12.5"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+# Google's Rust style guide, "When and how to write documentation": every public item documented
+# (a binary exports none), and no doc comment where rustdoc can't show it.
+missing_docs = "deny"
+unused_doc_comments = "deny"
 
 [workspace.lints.clippy]
+# Google's Rust style guide (https://google.github.io/styleguide/rustguide.html), as far as a
+# lint can check it; CONTRIBUTING.md lists the rules checked in review. Settings in clippy.toml.
+# Code organization: no glob imports; types imported, calls as `module::function` (at most two
+# path segments); no definitions in a mod.rs, and no foo.rs beside a foo/ directory.
 wildcard_imports = "deny"
 enum_glob_use = "deny"
-fn_params_excessive_bools = "deny"
-unused_async = "deny"
-await_holding_lock = "deny"
+absolute_paths = "deny"
+definition_in_module_root = "deny"
+self_named_module_files = "deny"
+# Ownership and borrowing: borrows over deep copies.
+redundant_clone = "deny"
+assigning_clones = "deny"
+implicit_clone = "deny"
+unnecessary_to_owned = "deny"
+needless_pass_by_value = "deny"
 rc_mutex = "deny"
+# Function inputs and outputs: flexible references; enums, not bools (max-fn-params-bools = 0).
+ptr_arg = "deny"
+borrowed_box = "deny"
+ref_option = "deny"
+ref_option_ref = "deny"
+fn_params_excessive_bools = "deny"
+# Traits: standard traits rather than look-alike methods; derive when possible; Default with new;
+# expected API sets together.
+should_implement_trait = "deny"
+inherent_to_string = "deny"
+new_without_default = "deny"
+derivable_impls = "deny"
+expl_impl_clone_on_copy = "deny"
+len_without_is_empty = "deny"
+iter_without_into_iter = "deny"
+into_iter_without_iter = "deny"
+# Concurrency: never reach inside a poisoned lock (disallowed-types); no lock held across await.
+disallowed_types = "deny"
+await_holding_lock = "deny"
+unused_async = "deny"
+# Naming: as_/to_/into_ conventions, new returns Self, descriptive lifetimes.
+wrong_self_convention = "deny"
+new_ret_no_self = "deny"
+single_char_lifetime_names = "deny"
+# Documentation: an `# Errors` section on a public function returning a Result, `# Panics` where it
+# can panic, `# Safety` only and always on unsafe ones; a short first paragraph (the summary), full
+# sentences, well-formed Markdown and links, doc tests without a needless main or #[test].
+missing_errors_doc = "deny"
+missing_panics_doc = "deny"
+missing_safety_doc = "deny"
+unnecessary_safety_doc = "deny"
+too_long_first_doc_paragraph = "deny"
+doc_paragraphs_missing_punctuation = "deny"
+empty_docs = "deny"
+doc_markdown = "deny"
+doc_link_with_quotes = "deny"
+doc_link_code = "deny"
+doc_broken_link = "deny"
+doc_lazy_continuation = "deny"
+doc_overindented_list_items = "deny"
+doc_nested_refdefs = "deny"
+doc_suspicious_footnotes = "deny"
+doc_comment_double_space_linebreaks = "deny"
+tabs_in_doc_comments = "deny"
+suspicious_doc_comments = "deny"
+empty_line_after_doc_comments = "deny"
+needless_doctest_main = "deny"
+test_attr_in_doctest = "deny"
+# Other features: #[non_exhaustive] on public enums and on structs with public fields;
+# #[must_use]; a SAFETY comment on any unsafe block (unsafe_code is forbidden anyway).
+exhaustive_enums = "deny"
+exhaustive_structs = "deny"
+must_use_candidate = "deny"
+return_self_not_must_use = "deny"
+double_must_use = "deny"
+undocumented_unsafe_blocks = "deny"
+# Implementation concerns: pattern matching over check-then-unwrap, expect over unwrap, every
+# variant named in a match, assertions with context, no for_each, no short closures around a
+# method in combinator chains, format! over String +, no panic::catch_unwind (disallowed-methods).
+unnecessary_unwrap = "deny"
+panicking_unwrap = "deny"
 unwrap_used = "deny"
+wildcard_enum_match_arm = "deny"
+match_wildcard_for_single_variants = "deny"
+missing_assert_message = "deny"
+needless_for_each = "deny"
+redundant_closure_for_method_calls = "deny"
+string_add = "deny"
+disallowed_methods = "deny"
+# Every allow says why.
 allow_attributes_without_reason = "deny"
+
+[workspace.lints.rustdoc]
+# Documentation that renders as written: links that resolve to public items, valid HTML, code
+# blocks rustdoc understands, URLs as links, and a crate-level overview in every crate.
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+redundant_explicit_links = "deny"
+bare_urls = "deny"
+invalid_html_tags = "deny"
+unescaped_backticks = "deny"
+invalid_codeblock_attributes = "deny"
+invalid_rust_codeblocks = "deny"
+missing_crate_level_docs = "deny"
 
 [profile.release]
 # Whole-program optimisation: inlines across crates (webrtc-rs, tokio) on the per-packet path.

@@ -1,6 +1,22 @@
 //! Interarrival jitter estimator (Galène `jitter`, RFC 3550 section 6.4.1).
+//!
+//! # Examples
+//!
+//! ```
+//! use galene_rtputil::{jitter, rtptime};
+//!
+//! // Video's RTP clock runs at 90 kHz.
+//! let estimator = jitter::Estimator::new(90_000);
+//! // The RTP timestamp of each packet, as it arrives.
+//! for timestamp in [0, 3000, 6000] {
+//!     estimator.accumulate(timestamp);
+//! }
+//! // In units of 1/90000 s, as receiver reports carry it; or in nanoseconds:
+//! let nanos = rtptime::to_duration(estimator.jitter().into(), estimator.hz());
+//! ```
 
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering::Relaxed;
 
 use crate::rtptime;
 
@@ -23,6 +39,7 @@ pub struct Estimator {
 
 impl Estimator {
     /// Creates a jitter estimator that uses units of 1/`hz` seconds.
+    #[must_use]
     pub fn new(hz: u32) -> Self {
         Estimator {
             hz,
