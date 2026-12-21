@@ -5,7 +5,17 @@ galene-diskwriter, galenectl), newest first. They are released together, with on
 
 ## Unreleased
 
+## 0.4.1 (2026-12-21)
+
+Documentation, and two small fixes; no API change.
+
 - The switch that logs every signalling message is `GALENE_DEBUG` (it was `TWOGETHER_DEBUG`).
+- The `-static` help text no longer promises a built-in web UI: the `galene` program has none,
+  and uses Galène's web client from `-static`.
+- README: the Quick start clones Galène's repository for its web client as a step of its own;
+  what changed is in CHANGES.md, and where galene differs from Galène in
+  [docs/differences-from-galene.md](docs/differences-from-galene.md), each claim checked
+  against both codes. The release steps are in the right order: the dry run needs the tag.
 
 ## 0.4.0 (2026-12-21)
 

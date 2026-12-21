@@ -145,13 +145,14 @@ cargo audit                # known vulnerabilities; GitHub runs it on every push
 ## Releasing
 
 1. Set the new version in `Cargo.toml`: under `[workspace.package]`, and the four internal
-   crates under `[workspace.dependencies]`.
+   crates under `[workspace.dependencies]`; then `cargo update -w`.
 2. In `CHANGES.md`, turn "Unreleased" into the new version and its date.
-3. Check it: `scripts/release.sh v0.1.1 --dry-run`.
-4. Commit, then tag and push: `git tag v0.1.1 && git push origin main v0.1.1`.
+3. Run `make ci`, commit, and tag: `git tag v0.1.1`.
+4. Check the release: `scripts/release.sh v0.1.1 --dry-run` (it needs the tag).
+5. Push: `git push origin main v0.1.1`.
 
-The tag starts `.github/workflows/release.yml`: it runs the tests, then `scripts/release.sh`
-publishes every crate to crates.io, dependencies first. It needs a crates.io API token in the
+The tag starts `.github/workflows/release.yml`: it checks formatting, lints and docs, runs the
+tests, then `scripts/release.sh` publishes every crate to crates.io, dependencies first. It needs a crates.io API token in the
 repository secret `CARGO_REGISTRY_TOKEN`. A published version can't be replaced or deleted.
 
 ## Licence
