@@ -7,8 +7,7 @@ files, the same command-line flags, HTTP routes, admin API and recordings. Galè
 client, `galenectl` and WHIP tools such as OBS work with it unchanged.
 
 It runs on its own, as the `galene` program, or as a library under an app that adds its own
-routes, web pages and settings. [2gether](https://github.com/3-1gether/2gether), a private
-calls app, is built this way.
+routes, web pages and settings.
 
 ## Features
 
@@ -60,7 +59,7 @@ The flags are Galène's:
 | `-relay-only` | All media through TURN relays |
 | `-mdns` | Accepted for compatibility: remote mDNS names are always resolved |
 
-`TWOGETHER_DEBUG=1` logs every signalling message.
+`GALENE_DEBUG=1` logs every signalling message.
 
 `galenectl` manages groups, users and tokens through the admin API, as Galène's does:
 
@@ -95,7 +94,7 @@ server's test helpers.
 An app can leave out the parts it doesn't use (`default-features = false`, then the features it
 wants): `group-pages` (Galène's web client's pages, `.status` and `/public-groups.json`), `whip`,
 `admin-api` (`/galene-api/`, which `galenectl` uses) and `recording`. What isn't built isn't
-served. 2gether uses none of them.
+served.
 
 ### Changes in 0.4
 

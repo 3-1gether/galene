@@ -31,8 +31,8 @@ use crate::media::{
 use crate::protocol::{self, Message, PROTOCOL_VERSION};
 use crate::stats;
 
-/// `TWOGETHER_DEBUG=1` logs the signalling messages of every client.
-static DEBUG: LazyLock<bool> = LazyLock::new(|| env::var_os("TWOGETHER_DEBUG").is_some());
+/// `GALENE_DEBUG=1` logs the signalling messages of every client.
+static DEBUG: LazyLock<bool> = LazyLock::new(|| env::var_os("GALENE_DEBUG").is_some());
 
 /// Streams a connection may publish at once (a camera, a screen, a few more): each takes ports
 /// and open files, so without a limit one client could use up the server's. Go has none.
@@ -1934,7 +1934,7 @@ mod tests {
         assert_eq!(client.data(), keys(300..400, json!(1)));
 
         // A request names a few short labels, with a few short tracks each, as Galène's client and
-        // 2gether's page do; more is refused as a request of the wrong type is.
+        // other apps' pages do; more is refused as a request of the wrong type is.
         let request = |r: Value| Message {
             request: Some(r),
             ..Message::new("request")
