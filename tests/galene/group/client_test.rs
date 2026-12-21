@@ -62,7 +62,10 @@ fn test_good() {
 #[test]
 fn test_bad() {
     assert!(matches!(pw2().matches("bad"), Ok(false)), "pw2 matches bad");
-    assert!(matches!(pw2().matches("bad1"), Ok(false)), "pw2 matches bad1");
+    assert!(
+        matches!(pw2().matches("bad1"), Ok(false)),
+        "pw2 matches bad1"
+    );
     assert!(matches!(pw3().matches("bad"), Ok(false)), "pw3 matches");
     assert!(matches!(pw4().matches("bad"), Ok(false)), "pw4 matches");
     assert!(matches!(pw5().matches(""), Ok(false)), "pw5 matches");

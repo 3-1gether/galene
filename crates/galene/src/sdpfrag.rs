@@ -41,12 +41,20 @@ impl SdpFrag {
                 }
             } else if let Some(mline) = l.strip_prefix("m=") {
                 self.media_descriptions.extend(media.take());
-                media = Some(MediaDescription { m_line: mline.to_owned(), ..Default::default() });
+                media = Some(MediaDescription {
+                    m_line: mline.to_owned(),
+                    ..Default::default()
+                });
             } else if let Some(mid) = l.strip_prefix("a=mid:") {
-                let Some(m) = &mut media else { return Err("unexpected mid") };
+                let Some(m) = &mut media else {
+                    return Err("unexpected mid");
+                };
                 m.mid = mid.to_owned();
             } else if let Some(c) = l.strip_prefix("a=candidate:") {
-                let mut init = RTCIceCandidateInit { candidate: c.to_owned(), ..Default::default() };
+                let mut init = RTCIceCandidateInit {
+                    candidate: c.to_owned(),
+                    ..Default::default()
+                };
                 if !self.username_fragment.is_empty() {
                     init.username_fragment = Some(self.username_fragment.clone());
                 }
@@ -114,7 +122,13 @@ impl SdpFrag {
     }
 }
 
-fn patch(ufrag: &str, pwd: &str, old: Vec<Attribute>, cs: &[RTCIceCandidateInit], override_: bool) -> Vec<Attribute> {
+fn patch(
+    ufrag: &str,
+    pwd: &str,
+    old: Vec<Attribute>,
+    cs: &[RTCIceCandidateInit],
+    override_: bool,
+) -> Vec<Attribute> {
     let mut attrs = vec![];
     for a in old {
         if a.key == "ice-ufrag" {
@@ -129,7 +143,10 @@ fn patch(ufrag: &str, pwd: &str, old: Vec<Attribute>, cs: &[RTCIceCandidateInit]
             attrs.push(a);
         }
     }
-    attrs.extend(cs.iter().map(|c| Attribute::new("candidate".into(), Some(c.candidate.clone()))));
+    attrs.extend(
+        cs.iter()
+            .map(|c| Attribute::new("candidate".into(), Some(c.candidate.clone()))),
+    );
     attrs
 }
 
@@ -164,15 +181,36 @@ pub fn patch_sdp(mut s: SessionDescription, f: &SdpFrag) -> (SessionDescription,
 
     let override_ = ufrag != ufrag1 || pwd != pwd1;
 
-    s.attributes = patch(&ufrag1, &pwd1, std::mem::take(&mut s.attributes), &f.candidates, override_);
+    s.attributes = patch(
+        &ufrag1,
+        &pwd1,
+        std::mem::take(&mut s.attributes),
+        &f.candidates,
+        override_,
+    );
     for (i, m) in s.media_descriptions.iter_mut().enumerate() {
-        let cs = f.media_descriptions.get(i).map(|mm| &mm.candidates[..]).unwrap_or_default();
-        m.attributes = patch(&ufrag1, &pwd1, std::mem::take(&mut m.attributes), cs, override_);
+        let cs = f
+            .media_descriptions
+            .get(i)
+            .map(|mm| &mm.candidates[..])
+            .unwrap_or_default();
+        m.attributes = patch(
+            &ufrag1,
+            &pwd1,
+            std::mem::take(&mut m.attributes),
+            cs,
+            override_,
+        );
     }
     (s, override_)
 }
 
-fn get_candidates(attrs: &[Attribute], mid: Option<&str>, index: Option<u16>, ufrag: &str) -> Vec<RTCIceCandidateInit> {
+fn get_candidates(
+    attrs: &[Attribute],
+    mid: Option<&str>,
+    index: Option<u16>,
+    ufrag: &str,
+) -> Vec<RTCIceCandidateInit> {
     attrs
         .iter()
         .filter(|a| a.key == "candidate")

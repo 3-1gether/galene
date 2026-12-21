@@ -42,7 +42,9 @@ pub fn etag_match(etag: &str, header: &str) -> bool {
         if h.starts_with('*') {
             return !etag.is_empty();
         }
-        let Some((e, rest)) = scan_etag(h) else { return false };
+        let Some((e, rest)) = scan_etag(h) else {
+            return false;
+        };
         if e == etag {
             return true;
         }
@@ -52,7 +54,12 @@ pub fn etag_match(etag: &str, header: &str) -> bool {
 
 /// Some(status) if the request's preconditions fail and that status must be returned.
 pub fn check(method: &Method, headers: &HeaderMap, etag: &str) -> Option<StatusCode> {
-    let get = |h| headers.get(h).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let get = |h| {
+        headers
+            .get(h)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+    };
     let im = get(header::IF_MATCH);
     if !im.is_empty() && !etag_match(etag, im) {
         return Some(StatusCode::PRECONDITION_FAILED);

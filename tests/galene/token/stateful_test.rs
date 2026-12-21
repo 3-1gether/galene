@@ -245,7 +245,13 @@ fn expect_token_array(a: &[Stateful], b: &[Stateful]) {
     let mut bb = b.to_vec();
     bb.sort_by(|x, y| x.token.cmp(&y.token));
 
-    assert_eq!(aa.len(), bb.len(), "Not equal: {} != {}", aa.len(), bb.len());
+    assert_eq!(
+        aa.len(),
+        bb.len(),
+        "Not equal: {} != {}",
+        aa.len(),
+        bb.len()
+    );
 
     for (i, ta) in aa.iter().enumerate() {
         let tb = &bb[i];
@@ -364,7 +370,8 @@ fn test_token_storage() {
 
     let err = fs::metadata(&filename).err();
     assert!(
-        err.as_ref().is_some_and(|e| e.kind() == io::ErrorKind::NotFound),
+        err.as_ref()
+            .is_some_and(|e| e.kind() == io::ErrorKind::NotFound),
         "existence check: {err:?}"
     );
 }

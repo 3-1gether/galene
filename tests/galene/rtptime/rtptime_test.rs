@@ -65,7 +65,12 @@ fn test_time() {
         (SECOND * 10000000 / i64::from(JIFFIES_PER_SEC)) as u64,
     ));
     let d = jiffies() - c;
-    assert!(!differs(d, 10000000, 1000000), "Expected {}, got {}", 10000000, d);
+    assert!(
+        !differs(d, 10000000, 1000000),
+        "Expected {}, got {}",
+        10000000,
+        d
+    );
 }
 
 #[test]

@@ -237,7 +237,9 @@ fn test_non_writable_groups() {
         failed = true;
     }
 
-    let err = s.update_description("test", "", &Description::default()).err();
+    let err = s
+        .update_description("test", "", &Description::default())
+        .err();
     if !matches!(err, Some(Error::NotAuthorised(NotAuthorised::NotWritable))) {
         eprintln!("UpdateDescription: got {err:?}, expected ErrDescriptionsNotWritable");
         failed = true;
@@ -370,7 +372,10 @@ fn test_user(s: &GroupStore, username: &str, wildcard: bool) -> bool {
             token.clone()
         }
         _ => {
-            eprintln!("GetDescription: got {r:?}, expected {:?} {:?}", None::<Error>, "observe");
+            eprintln!(
+                "GetDescription: got {r:?}, expected {:?} {:?}",
+                None::<Error>, "observe"
+            );
             failed = true;
             r.map(|(_, token)| token).unwrap_or_default()
         }

@@ -101,7 +101,10 @@ struct Ctl {
 
 /// log.Fatal
 pub fn fatal(msg: impl Display) -> ! {
-    eprintln!("{} {msg}", jiff::ZonedDateTime::now().strftime("%Y/%m/%d %H:%M:%S"));
+    eprintln!(
+        "{} {msg}",
+        jiff::ZonedDateTime::now().strftime("%Y/%m/%d %H:%M:%S")
+    );
     exit(1)
 }
 
@@ -712,12 +715,7 @@ fn update_user_cmd(ctl: &Ctl, name: &str, args: &[String]) {
     );
     let rest = fs.parse_or_exit(args);
     no_args(&fs, &rest);
-    let u = ctl.user_url(
-        fs.bool("wildcard"),
-        &fs.str("group"),
-        &fs.str("user"),
-        &[],
-    );
+    let u = ctl.user_url(fs.bool("wildcard"), &fs.str("group"), &fs.str("user"), &[]);
     let perms = permissions_flag(&fs, false);
     ctl.update_json(&u, |m| {
         if let Some(p) = perms {
@@ -801,7 +799,11 @@ fn list_tokens_cmd(ctl: &Ctl, name: &str, args: &[String]) {
                         "(expired)".to_string()
                     } else {
                         let time = written.time().unwrap_or(jiff::civil::Time::midnight());
-                        written.date().to_datetime(time).strftime("%Y-%m-%d %H:%M:%S").to_string()
+                        written
+                            .date()
+                            .to_datetime(time)
+                            .strftime("%Y-%m-%d %H:%M:%S")
+                            .to_string()
                     }
                 }
             };

@@ -37,7 +37,10 @@ fn test_vp8_keyframe() {
 
         let kf = keyframe("video/vp8", payload);
         let (kf, kf_known) = (kf == Some(true), kf.is_some());
-        assert!(kf == (i == 0) && kf_known, "Keyframe(p{i}): {kf} {kf_known}");
+        assert!(
+            kf == (i == 0) && kf_known,
+            "Keyframe(p{i}): {kf} {kf_known}"
+        );
     }
 }
 
@@ -81,7 +84,10 @@ fn test_vp9_keyframe() {
 
         let kf = keyframe("video/vp9", payload);
         let (kf, kf_known) = (kf == Some(true), kf.is_some());
-        assert!(kf == (i == 0) && kf_known, "Keyframe(p{i}): {kf} {kf_known}");
+        assert!(
+            kf == (i == 0) && kf_known,
+            "Keyframe(p{i}): {kf} {kf_known}"
+        );
     }
 }
 
@@ -113,7 +119,10 @@ fn test_h264_keyframe() {
 
         let kf = keyframe("video/h264", payload);
         let (kf, kf_known) = (kf == Some(true), kf.is_some());
-        assert!(kf == (i == 0) && kf_known, "Keyframe(p{i}): {kf} {kf_known}");
+        assert!(
+            kf == (i == 0) && kf_known,
+            "Keyframe(p{i}): {kf} {kf_known}"
+        );
     }
 }
 

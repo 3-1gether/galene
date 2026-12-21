@@ -16,16 +16,40 @@ fn test_no_drops() {
     let m = Map::default();
 
     let (ok, s, p) = okp(m.map(42, 1001));
-    assert!(ok && s == 42 && p == 0, "Expected 42, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 42 && p == 0,
+        "Expected 42, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let (ok, s, p) = okp(m.map(43, 1001));
-    assert!(ok && s == 43 && p == 0, "Expected 43, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 43 && p == 0,
+        "Expected 43, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let (ok, s, p) = okp(m.map(44, 1002));
-    assert!(ok && s == 44 && p == 0, "Expected 43, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 44 && p == 0,
+        "Expected 43, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let (ok, s, p) = okp(m.map(40, 1000));
-    assert!(ok && s == 40 && p == 0, "Expected 40, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 40 && p == 0,
+        "Expected 40, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let i = lock(&m.inner);
     assert!(
@@ -42,16 +66,34 @@ fn test_reorder() {
     let m = Map::default();
 
     let (ok, s, p) = okp(m.map(42, 1001));
-    assert!(ok && s == 42 && p == 0, "Expected 42, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 42 && p == 0,
+        "Expected 42, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let ok = m.drop_packet(43, 1002);
     assert!(ok, "Expected ok");
 
     let (ok, s, p) = okp(m.map(45, 1003));
-    assert!(ok && s == 44 && p == 1, "Expected 44, 1, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 44 && p == 1,
+        "Expected 44, 1, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let (ok, s, p) = okp(m.map(44, 1003));
-    assert!(ok && s == 43 && p == 1, "Expected 43, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 43 && p == 1,
+        "Expected 43, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 }
 
 #[test]
@@ -60,40 +102,109 @@ fn test_drop() {
     let pid_delta = || lock(&m.inner).pid_delta;
 
     let (ok, s, p) = okp(m.map(42, 1001));
-    assert!(ok && s == 42 && p == 0, "Expected 42, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 42 && p == 0,
+        "Expected 42, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let ok = m.drop_packet(43, 1001);
-    assert!(ok && pid_delta() == 0, "Expected 0, got {}, {}", ok, pid_delta());
+    assert!(
+        ok && pid_delta() == 0,
+        "Expected 0, got {}, {}",
+        ok,
+        pid_delta()
+    );
 
     let (ok, s, p) = okp(m.map(44, 1001));
-    assert!(ok && s == 43 && p == 0, "Expected 43, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 43 && p == 0,
+        "Expected 43, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let (ok, s, p) = okp(m.map(45, 1002));
-    assert!(ok && s == 44 && p == 0, "Expected 44, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 44 && p == 0,
+        "Expected 44, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let ok = m.drop_packet(46, 1003);
-    assert!(ok && pid_delta() == 1, "Expected 1, got {}, {}", ok, pid_delta());
+    assert!(
+        ok && pid_delta() == 1,
+        "Expected 1, got {}, {}",
+        ok,
+        pid_delta()
+    );
 
     let (ok, s, p) = okp(m.map(47, 1003));
-    assert!(ok && s == 45 && p == 1, "Expected 45, 1, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 45 && p == 1,
+        "Expected 45, 1, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let ok = m.drop_packet(48, 1003);
-    assert!(ok && pid_delta() == 1, "Expected 1, got {}, {}", ok, pid_delta());
+    assert!(
+        ok && pid_delta() == 1,
+        "Expected 1, got {}, {}",
+        ok,
+        pid_delta()
+    );
 
     let (ok, s, p) = okp(m.map(49, 1003));
-    assert!(ok && s == 46 && p == 1, "Expected 45, 1, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 46 && p == 1,
+        "Expected 45, 1, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let (ok, s, p) = okp(m.map(60, 1007));
-    assert!(ok && s == 57 && p == 1, "Expected 57, 1, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 57 && p == 1,
+        "Expected 57, 1, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let (ok, s, p) = okp(m.map(13, 1000));
-    assert!(ok && s == 13 && p == 0, "Expected 13, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 13 && p == 0,
+        "Expected 13, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let (ok, s, p) = okp(m.map(44, 1001));
-    assert!(ok && s == 43 && p == 0, "Expected 43, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 43 && p == 0,
+        "Expected 43, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let (ok, s, p) = okp(m.map(45, 1002));
-    assert!(ok && s == 44 && p == 0, "Expected 44, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 44 && p == 0,
+        "Expected 44, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let (ok, _s, _p) = okp(m.map(48, 3));
     assert!(!ok, "Expected not ok");
@@ -102,10 +213,22 @@ fn test_drop() {
     assert!(!ok, "Expected not ok");
 
     let (ok, s, p) = okp(lock(&m.inner).direct(13));
-    assert!(ok && s == 13 && p == 0, "Expected 13, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 13 && p == 0,
+        "Expected 13, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let (ok, s, p) = okp(m.reverse(44));
-    assert!(ok && s == 45 && p == 0, "Expected 45, 0, got {} {} {}", ok, s, p);
+    assert!(
+        ok && s == 45 && p == 0,
+        "Expected 45, 0, got {} {} {}",
+        ok,
+        s,
+        p
+    );
 }
 
 #[test]
@@ -114,16 +237,38 @@ fn test_wraparound() {
     let pid_delta = || lock(&m.inner).pid_delta;
 
     let (ok, s, p) = okp(m.map(0, 0));
-    assert!(ok && s == 0 && p == 0, "Expected 0, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 0 && p == 0,
+        "Expected 0, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let (ok, s, p) = okp(m.map(1, 0));
-    assert!(ok && s == 1 && p == 0, "Expected 1, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 1 && p == 0,
+        "Expected 1, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let ok = m.drop_packet(2, 1);
-    assert!(ok && pid_delta() == 1, "Expected 1, got {}, {}", ok, pid_delta());
+    assert!(
+        ok && pid_delta() == 1,
+        "Expected 1, got {}, {}",
+        ok,
+        pid_delta()
+    );
 
     let ok = m.drop_packet(3, 1);
-    assert!(ok && pid_delta() == 1, "Expected 1, got {}, {}", ok, pid_delta());
+    assert!(
+        ok && pid_delta() == 1,
+        "Expected 1, got {}, {}",
+        ok,
+        pid_delta()
+    );
 
     for i in 4..256000i32 {
         let (ok, s, p) = okp(m.map(i as u16, ((i / 2) & 0x7FFF) as u16));
@@ -156,16 +301,38 @@ fn test_wraparound_drop() {
     let pid_delta = || lock(&m.inner).pid_delta;
 
     let (ok, s, p) = okp(m.map(0, 0));
-    assert!(ok && s == 0 && p == 0, "Expected 0, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 0 && p == 0,
+        "Expected 0, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let (ok, s, p) = okp(m.map(1, 0));
-    assert!(ok && s == 1 && p == 0, "Expected 1, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 1 && p == 0,
+        "Expected 1, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let ok = m.drop_packet(2, 1);
-    assert!(ok && pid_delta() == 1, "Expected 1, got {}, {}", ok, pid_delta());
+    assert!(
+        ok && pid_delta() == 1,
+        "Expected 1, got {}, {}",
+        ok,
+        pid_delta()
+    );
 
     let ok = m.drop_packet(3, 1);
-    assert!(ok && pid_delta() == 1, "Expected 1, got {}, {}", ok, pid_delta());
+    assert!(
+        ok && pid_delta() == 1,
+        "Expected 1, got {}, {}",
+        ok,
+        pid_delta()
+    );
 
     let mut i = 4i32;
     while i < 256000 {
@@ -212,16 +379,39 @@ fn test_reset() {
     let pid_delta = || lock(&m.inner).pid_delta;
 
     let (ok, s, p) = okp(m.map(42, 1001));
-    assert!(ok && s == 42 && p == 0, "Expected 42, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 42 && p == 0,
+        "Expected 42, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let ok = m.drop_packet(43, 1001);
-    assert!(ok && pid_delta() == 0, "Expected 0, got {}, {}", ok, pid_delta());
+    assert!(
+        ok && pid_delta() == 0,
+        "Expected 0, got {}, {}",
+        ok,
+        pid_delta()
+    );
 
     let (ok, s, p) = okp(m.map(44, 1001));
-    assert!(ok && s == 43 && p == 0, "Expected 43, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 43 && p == 0,
+        "Expected 43, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     let (ok, s, p) = okp(m.map(40000, 2001));
-    assert!(ok && s == 40000 && p == 0, "Expected 32000, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 40000 && p == 0,
+        "Expected 32000, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 
     {
         let i = lock(&m.inner);
@@ -231,5 +421,11 @@ fn test_reset() {
     }
 
     let (ok, s, p) = okp(m.map(40001, 2001));
-    assert!(ok && s == 40001 && p == 0, "Expected 32001, 0, got {}, {}, {}", ok, s, p);
+    assert!(
+        ok && s == 40001 && p == 0,
+        "Expected 32001, 0, got {}, {}, {}",
+        ok,
+        s,
+        p
+    );
 }

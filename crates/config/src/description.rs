@@ -387,13 +387,23 @@ impl Description {
         }
     }
 
-    fn password_permission(&self, group: &str, creds: &ClientCredentials) -> Result<&Permissions, Error> {
+    fn password_permission(
+        &self,
+        group: &str,
+        creds: &ClientCredentials,
+    ) -> Result<&Permissions, Error> {
         let username = creds
             .username
             .as_ref()
             .ok_or_else(|| Error::other("username not provided"))?;
         if let Some(u) = self.users.as_ref().and_then(|u| u.get(username)) {
-            return if crate::throttle::matches(group, username, &u.password, &creds.password, creds.sender)? {
+            return if crate::throttle::matches(
+                group,
+                username,
+                &u.password,
+                &creds.password,
+                creds.sender,
+            )? {
                 Ok(&u.permissions)
             } else {
                 Err(NotAuthorised::BadPassword.into())
@@ -402,8 +412,14 @@ impl Description {
         // The wildcard password, whatever the username: guesses count as one account's.
         match &self.wildcard_user {
             Some(w)
-                if crate::throttle::matches(group, "*", &w.password, &creds.password, creds.sender)
-                    .unwrap_or(false) =>
+                if crate::throttle::matches(
+                    group,
+                    "*",
+                    &w.password,
+                    &creds.password,
+                    creds.sender,
+                )
+                .unwrap_or(false) =>
             {
                 Ok(&w.permissions)
             }
@@ -442,7 +458,9 @@ impl Description {
             }
             (username, perms)
         } else if let Some(u) = &creds.username {
-            let perms = self.password_permission(group, creds)?.permissions(Some(self));
+            let perms = self
+                .password_permission(group, creds)?
+                .permissions(Some(self));
             (u.clone(), perms)
         } else {
             return Err(Error::other("neither username nor token provided"));
@@ -548,7 +566,10 @@ mod tests {
         let d: Description = serde_json::from_str(j).unwrap();
         assert_eq!((d.max_clients, d.max_clients_per_user), (6, 4));
         assert_eq!(serde_json::to_string(&d).unwrap(), j);
-        let unlimited = Description { max_clients_per_user: 0, ..d };
+        let unlimited = Description {
+            max_clients_per_user: 0,
+            ..d
+        };
         assert_eq!(
             serde_json::to_string(&unlimited).unwrap(),
             r#"{"max-clients":6,"auto-subgroups":true}"#

@@ -79,11 +79,22 @@ fn test_chat_history() {
         });
     }
     let h = g.chat_history();
-    assert_eq!(h.len(), MAX_CHAT_HISTORY, "Expected {MAX_CHAT_HISTORY}, got {}", h.len());
+    assert_eq!(
+        h.len(),
+        MAX_CHAT_HISTORY,
+        "Expected {MAX_CHAT_HISTORY}, got {}",
+        h.len()
+    );
     for (i, s) in h.iter().enumerate() {
         let j = i + MAX_CHAT_HISTORY;
         assert_eq!(s.id, format!("id-{j}"), "Expected {j}, got {}", s.id);
-        assert_eq!(s.source, format!("source-{}", j % 4), "Expected {}, got {}", j % 4, s.id);
+        assert_eq!(
+            s.source,
+            format!("source-{}", j % 4),
+            "Expected {}, got {}",
+            j % 4,
+            s.id
+        );
         assert_eq!(
             s.value.as_ref().and_then(Value::as_str),
             Some(format!("{j}").as_str()),
@@ -129,7 +140,11 @@ fn creds(username: &str, password: &str) -> ClientCredentials {
 }
 
 fn bad_clients() -> Vec<ClientCredentials> {
-    vec![creds("jch", "foo"), creds("john", "foo"), creds("james", "foo")]
+    vec![
+        creds("jch", "foo"),
+        creds("john", "foo"),
+        creds("james", "foo"),
+    ]
 }
 
 const DESC2_JSON: &str = r#"
@@ -151,14 +166,20 @@ const DESC2_JSON: &str = r#"
 
 fn good_clients() -> Vec<(ClientCredentials, Vec<&'static str>)> {
     vec![
-        (creds("jch", "topsecret"), vec!["op", "present", "message", "caption", "token"]),
+        (
+            creds("jch", "topsecret"),
+            vec!["op", "present", "message", "caption", "token"],
+        ),
         (creds("john", "secret"), vec!["present", "message"]),
         (creds("james", "secret2"), vec!["message"]),
         (creds("paul", "secret3"), vec!["message"]),
         (creds("peter", "secret4"), vec![]),
         (creds("admin", "admin"), vec!["admin"]),
         (
-            ClientCredentials { username: Some("speech-to-text".into()), ..Default::default() },
+            ClientCredentials {
+                username: Some("speech-to-text".into()),
+                ..Default::default()
+            },
             vec!["caption"],
         ),
     ]
@@ -166,7 +187,11 @@ fn good_clients() -> Vec<(ClientCredentials, Vec<&'static str>)> {
 
 /// The token store and canonical host are globals in Go; neither matters to password
 /// authentication.
-fn get_permission(desc: &Desc, group: &str, c: &ClientCredentials) -> Result<(String, Vec<String>), Error> {
+fn get_permission(
+    desc: &Desc,
+    group: &str,
+    c: &ClientCredentials,
+) -> Result<(String, Vec<String>), Error> {
     desc.get_permission(group, c, "", &TokenStore::new(None))
 }
 
@@ -178,7 +203,10 @@ fn test_permissions() {
     for c in bad_clients() {
         // bad <username>
         let r = get_permission(&g.description(), &g.name, &c);
-        assert!(matches!(r, Err(Error::NotAuthorised(_))), "GetPermission {c:?}: {r:?}");
+        assert!(
+            matches!(r, Err(Error::NotAuthorised(_))),
+            "GetPermission {c:?}: {r:?}"
+        );
     }
 
     for (c, p) in good_clients() {
@@ -207,7 +235,9 @@ fn test_extra_permissions() {
     let mut d: Desc = serde_json::from_str(j).unwrap_or_else(|e| panic!("unmarshal: {e}"));
 
     let doit = |d: &Desc, u: &str, p: &[&str]| {
-        let pu = d.users.as_ref().unwrap()[u].permissions.permissions(Some(d));
+        let pu = d.users.as_ref().unwrap()[u]
+            .permissions
+            .permissions(Some(d));
         assert!(permissions_equal(&pu, p), "{u}: expected {p:?}, got {pu:?}");
     };
 
@@ -218,7 +248,11 @@ fn test_extra_permissions() {
     d.allow_recording = true;
     d.unrestricted_tokens = false;
 
-    doit(&d, "jch", &["op", "record", "token", "present", "message", "caption"]);
+    doit(
+        &d,
+        "jch",
+        &["op", "record", "token", "present", "message", "caption"],
+    );
     doit(&d, "john", &["present", "message"]);
     doit(&d, "james", &[]);
 
@@ -232,7 +266,11 @@ fn test_extra_permissions() {
     d.allow_recording = true;
     d.unrestricted_tokens = true;
 
-    doit(&d, "jch", &["op", "record", "token", "present", "message", "caption"]);
+    doit(
+        &d,
+        "jch",
+        &["op", "record", "token", "present", "message", "caption"],
+    );
     doit(&d, "john", &["token", "present", "message"]);
     doit(&d, "james", &[]);
 }
@@ -242,7 +280,10 @@ fn test_username_taken() {
     let desc: Desc = serde_json::from_str(DESC2_JSON).unwrap_or_else(|e| panic!("unmarshal: {e}"));
     let g = Group::new("", Arc::new(desc));
 
-    assert!(!g.user_exists(""), "UserExists(\"\") is true, expected false");
+    assert!(
+        !g.user_exists(""),
+        "UserExists(\"\") is true, expected false"
+    );
     assert!(g.user_exists("john"), "UserExists(john) is false");
     assert!(g.user_exists("james"), "UserExists(james) is false");
     assert!(!g.user_exists("paul"), "UserExists(paul) is true");
@@ -266,7 +307,10 @@ fn test_fmtp_value() {
 
     for (fmtp, key, value) in fmtp_tests {
         let v = fmtp_value(fmtp, key);
-        assert_eq!(v, *value, "fmtpValue({fmtp}, {key}) = {v}, expected {value}");
+        assert_eq!(
+            v, *value,
+            "fmtpValue({fmtp}, {key}) = {v}, expected {value}"
+        );
     }
 }
 
@@ -304,7 +348,9 @@ fn test_payload_type_distinct() {
         let codec = codecs_from_name(n);
         assert!(!codec.is_empty(), "{n}: unknown codec");
         let pt = codec_payload_type(&codec[0].mime_type, &codec[0].sdp_fmtp_line);
-        let Some(pt) = pt else { panic!("{}: unknown codec", codec[0].mime_type) };
+        let Some(pt) = pt else {
+            panic!("{}: unknown codec", codec[0].mime_type)
+        };
         if let Some(other) = m.get(&pt) {
             panic!("Duplicate ptype {pt}: {n} and {other}");
         }

@@ -52,7 +52,8 @@ impl Inner {
             // (bytes per packet × packet rate); rounding each separately, as Galène does,
             // lets them disagree by one when the interval isn't a whole second.
             rate = if packets > 0 {
-                ((u64::from(bytes) * u64::from(packet_rate) + u64::from(packets) / 2) / u64::from(packets)) as u32
+                ((u64::from(bytes) * u64::from(packet_rate) + u64::from(packets) / 2)
+                    / u64::from(packets)) as u32
             } else {
                 ((u64::from(bytes) * jps + jiffies / 2) / jiffies) as u32
             };

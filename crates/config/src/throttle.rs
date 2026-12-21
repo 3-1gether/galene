@@ -99,7 +99,12 @@ fn waiting(entries: &HashMap<Key, Entry>, group: &str, user: &str, who: Who) -> 
     let now = Instant::now();
     [Who::Anyone, Who::All, who]
         .into_iter()
-        .filter_map(|who| entries.get(&(group.to_owned(), user.to_owned(), who))?.until?.checked_duration_since(now))
+        .filter_map(|who| {
+            entries
+                .get(&(group.to_owned(), user.to_owned(), who))?
+                .until?
+                .checked_duration_since(now)
+        })
         .max()
 }
 
@@ -150,12 +155,23 @@ fn fail(group: &str, user: &str, who: Who, account: bool) -> bool {
                 .iter()
                 // Made-up names by age alone: a new one's count for its sender mustn't go to make
                 // room for its count for everyone, or it would wait later than an account.
-                .min_by_key(|((.., whose), e)| (e.account, e.account && !matches!(whose, Who::Sender(_)), e.last))
+                .min_by_key(|((.., whose), e)| {
+                    (
+                        e.account,
+                        e.account && !matches!(whose, Who::Sender(_)),
+                        e.last,
+                    )
+                })
                 .map(|(k, _)| k.clone())
         {
             entries.remove(&k);
         }
-        let e = entries.entry(key(w)).or_insert(Entry { failures: 0, last: now, until: None, account: false });
+        let e = entries.entry(key(w)).or_insert(Entry {
+            failures: 0,
+            last: now,
+            until: None,
+            account: false,
+        });
         e.account |= account;
         if now.duration_since(e.last) > FORGET {
             e.failures = 0;
@@ -174,7 +190,13 @@ fn fail(group: &str, user: &str, who: Who, account: bool) -> bool {
 /// unless that account is waiting (then as a wrong password, so the wait reveals nothing more). A
 /// check counts as a wrong one from its start until it's found right, so checks started together
 /// can't all get in before the wait.
-pub fn matches(group: &str, user: &str, password: &Password, given: &str, sender: Option<IpAddr>) -> Result<bool, Error> {
+pub fn matches(
+    group: &str,
+    user: &str,
+    password: &Password,
+    given: &str,
+    sender: Option<IpAddr>,
+) -> Result<bool, Error> {
     let who = Who::of(sender);
     if !fail(group, user, who, true) {
         return Err(NotAuthorised::BadPassword.into());
@@ -206,17 +228,26 @@ mod tests {
         reset();
         let pw = Password::plain("right");
         assert!(!matches("throttle-g", "u", &pw, "wrong", None).unwrap());
-        assert!(wait("throttle-g", "u", None).is_none() && ENTRIES.lock().is_empty(), "off");
+        assert!(
+            wait("throttle-g", "u", None).is_none() && ENTRIES.lock().is_empty(),
+            "off"
+        );
         enable(true);
         for _ in 0..FREE - 1 {
             assert!(!matches("throttle-g", "u", &pw, "wrong", None).unwrap());
         }
-        assert!(wait("throttle-g", "u", None).is_none(), "{FREE} failures are free");
+        assert!(
+            wait("throttle-g", "u", None).is_none(),
+            "{FREE} failures are free"
+        );
         assert!(!matches("throttle-g", "u", &pw, "wrong", None).unwrap());
         let w = wait("throttle-g", "u", None).unwrap();
         assert!(w > FIRST_WAIT - Duration::from_secs(1) && w <= FIRST_WAIT);
         // While waiting, even the right password is refused, as a wrong one.
-        assert!(matches!(matches("throttle-g", "u", &pw, "right", None), Err(Error::NotAuthorised(NotAuthorised::BadPassword))));
+        assert!(matches!(
+            matches("throttle-g", "u", &pw, "right", None),
+            Err(Error::NotAuthorised(NotAuthorised::BadPassword))
+        ));
         // Others aren't affected.
         assert!(matches("throttle-g", "v", &pw, "right", None).unwrap());
         assert!(matches("other-group", "u", &pw, "right", None).unwrap());
@@ -245,7 +276,10 @@ mod tests {
         assert!(wait("throttle-s", "u", guesser).is_some());
         assert!(wait("throttle-s", "u", None).is_none(), "not for everyone");
         assert!(matches("throttle-s", "u", &pw, "right", owner).unwrap());
-        assert!(wait("throttle-s", "u", guesser).is_some(), "the owner's success isn't the guesser's");
+        assert!(
+            wait("throttle-s", "u", guesser).is_some(),
+            "the owner's success isn't the guesser's"
+        );
         // A machine's whole IPv6 /64 is one sender; the next /64 is another.
         for _ in 0..FREE {
             record_wrong("throttle-s", "u6", ip("2001:db8:0:1::1"));
@@ -254,8 +288,15 @@ mod tests {
         assert!(wait("throttle-s", "u6", ip("2001:db8:0:2::1")).is_none());
         // Many senders' guesses add up: then everyone waits, as when nobody says who asks.
         for i in 0..FREE_ALL {
-            assert!(wait("throttle-s", "v", owner).is_none(), "after {i} failures");
-            record_wrong("throttle-s", "v", Some(IpAddr::from([198, 51, 100, i as u8])));
+            assert!(
+                wait("throttle-s", "v", owner).is_none(),
+                "after {i} failures"
+            );
+            record_wrong(
+                "throttle-s",
+                "v",
+                Some(IpAddr::from([198, 51, 100, i as u8])),
+            );
         }
         assert!(wait("throttle-s", "v", owner).is_some());
         assert!(wait("throttle-s", "v", None).is_some());
@@ -265,14 +306,27 @@ mod tests {
         }
         let entries = ENTRIES.lock();
         assert_eq!(entries.len(), MAX_ENTRIES);
-        assert!(entries.contains_key(&("throttle-s".into(), format!("nobody-{}", MAX_ENTRIES + 19), Who::Anyone)));
+        assert!(entries.contains_key(&(
+            "throttle-s".into(),
+            format!("nobody-{}", MAX_ENTRIES + 19),
+            Who::Anyone
+        )));
         drop(entries);
         reset();
     }
 
     /// A sender of its own for each `i`: a /64 in the documentation range.
     fn sender(i: usize) -> Option<IpAddr> {
-        Some(IpAddr::from([0x2001, 0xdb8, (i >> 16) as u16, i as u16, 0, 0, 0, 1]))
+        Some(IpAddr::from([
+            0x2001,
+            0xdb8,
+            (i >> 16) as u16,
+            i as u16,
+            0,
+            0,
+            0,
+            1,
+        ]))
     }
 
     #[test]
@@ -288,7 +342,9 @@ mod tests {
         // The guesser's count and everyone's, as they are now; and the table's size.
         let kept = || {
             let entries = ENTRIES.lock();
-            let kept = entries.iter().filter(|((g, u, _), e)| g == "throttle-f" && u == "u" && e.failures == FREE);
+            let kept = entries
+                .iter()
+                .filter(|((g, u, _), e)| g == "throttle-f" && u == "u" && e.failures == FREE);
             (kept.count(), entries.len())
         };
         // Only these two: other tests may count wrong passwords at the same time.
@@ -325,7 +381,10 @@ mod tests {
                 record_wrong("throttle-m", "x", guesser);
                 assert!(!matches("throttle-m", "u", &pw, "wrong", guesser).unwrap());
             }
-            (wait("throttle-m", "u", guesser).is_some(), wait("throttle-m", "x", guesser).is_some())
+            (
+                wait("throttle-m", "u", guesser).is_some(),
+                wait("throttle-m", "x", guesser).is_some(),
+            )
         };
         assert_eq!(both(FREE - 1), (false, false));
         assert_eq!(both(1), (true, true));
@@ -349,14 +408,28 @@ mod tests {
             if i % FREE as usize == 0 {
                 assert!(matches("throttle-a", "v", &pw, "right", None).unwrap());
             }
-            assert!(!matches("throttle-a", "v", &pw, "wrong", sender(FREE_ALL as usize + i)).unwrap());
+            assert!(
+                !matches(
+                    "throttle-a",
+                    "v",
+                    &pw,
+                    "wrong",
+                    sender(FREE_ALL as usize + i)
+                )
+                .unwrap()
+            );
         }
         let entries = ENTRIES.lock();
-        let everyones = entries.get(&("throttle-a".into(), "u".into(), Who::All)).map(|e| e.failures);
+        let everyones = entries
+            .get(&("throttle-a".into(), "u".into(), Who::All))
+            .map(|e| e.failures);
         let len = entries.len();
         drop(entries);
         assert_eq!((everyones, len), (Some(FREE_ALL), MAX_ENTRIES));
-        assert!(wait("throttle-a", "u", None).is_some(), "everyone still waits");
+        assert!(
+            wait("throttle-a", "u", None).is_some(),
+            "everyone still waits"
+        );
         reset();
     }
 
@@ -374,7 +447,11 @@ mod tests {
                     })
                 })
                 .collect();
-            threads.into_iter().map(|t| t.join().unwrap()).filter(|&checked| checked).count()
+            threads
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .filter(|&checked| checked)
+                .count()
         })
     }
 
@@ -385,9 +462,17 @@ mod tests {
         enable(true);
         // Slow, as a real hash is, so that the checks overlap.
         let pw = Password::pbkdf2("right", 10_000, 32, 8);
-        assert_eq!(checked_at_once("u", &pw, 1, 4 * FREE as usize), FREE as usize, "from one sender");
+        assert_eq!(
+            checked_at_once("u", &pw, 1, 4 * FREE as usize),
+            FREE as usize,
+            "from one sender"
+        );
         let senders = 2 * (FREE_ALL / FREE) as usize;
-        assert_eq!(checked_at_once("v", &pw, senders, FREE as usize), FREE_ALL as usize, "from many");
+        assert_eq!(
+            checked_at_once("v", &pw, senders, FREE as usize),
+            FREE_ALL as usize,
+            "from many"
+        );
         // The last free try is still checked, and the right password then clears the count.
         for _ in 0..FREE - 1 {
             assert!(!matches("throttle-r", "w", &pw, "wrong", None).unwrap());

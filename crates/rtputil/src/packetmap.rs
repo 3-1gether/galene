@@ -65,9 +65,7 @@ impl Map {
 impl Inner {
     fn map(&mut self, seqno: u16, pid: u16) -> Option<(u16, u16)> {
         if self.delta == 0 && self.entries.is_empty() {
-            if compare(self.next, seqno) != Greater
-                || self.next.wrapping_sub(seqno) > 8 * 1024
-            {
+            if compare(self.next, seqno) != Greater || self.next.wrapping_sub(seqno) > 8 * 1024 {
                 self.next = seqno.wrapping_add(1);
                 self.next_pid = pid;
             }
@@ -185,9 +183,7 @@ impl Inner {
             });
         }
 
-        self.pid_delta = self
-            .pid_delta
-            .wrapping_add(pid.wrapping_sub(self.next_pid));
+        self.pid_delta = self.pid_delta.wrapping_add(pid.wrapping_sub(self.next_pid));
         self.next_pid = pid;
 
         self.delta = self.delta.wrapping_sub(1);
@@ -267,7 +263,11 @@ mod tests {
         assert_eq!(pid_delta(&m), 1);
 
         for i in 4..256000u32 {
-            expect(m.map(i as u16, ((i / 2) & 0x7FFF) as u16), (i - 2) as u16, 1);
+            expect(
+                m.map(i as u16, ((i / 2) & 0x7FFF) as u16),
+                (i - 2) as u16,
+                1,
+            );
         }
 
         expect(

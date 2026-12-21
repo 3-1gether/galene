@@ -48,7 +48,13 @@ pub async fn start(port: u16) -> std::io::Result<()> {
     if ips.is_empty() {
         ips.push(Ipv4Addr::LOCALHOST.into());
     }
-    let mux = Arc::new(UdpMux { socket, port, ips, ufrags: Mutex::default(), peers: Mutex::default() });
+    let mux = Arc::new(UdpMux {
+        socket,
+        port,
+        ips,
+        ufrags: Mutex::default(),
+        peers: Mutex::default(),
+    });
     let _ = MUX.set(mux.clone());
     tokio::spawn(mux.run());
     Ok(())
@@ -81,14 +87,17 @@ fn stun_local_ufrag(b: &[u8]) -> Option<&str> {
 
 /// The ICE ufrag of an SDP.
 pub fn sdp_ufrag(sdp: &str) -> Option<&str> {
-    sdp.lines().find_map(|l| l.trim_end().strip_prefix("a=ice-ufrag:"))
+    sdp.lines()
+        .find_map(|l| l.trim_end().strip_prefix("a=ice-ufrag:"))
 }
 
 impl UdpMux {
     async fn run(self: Arc<Self>) {
         let mut buf = vec![0u8; 2048];
         loop {
-            let Ok((n, from)) = self.socket.recv_from(&mut buf).await else { continue };
+            let Ok((n, from)) = self.socket.recv_from(&mut buf).await else {
+                continue;
+            };
             let known = self.peers.lock().get(&from).cloned();
             let proxy = match known {
                 Some(p) => p,
@@ -134,7 +143,10 @@ impl UdpMux {
     pub fn rewrite_candidate(&self, candidate: &str, port: u16) -> Vec<String> {
         let f: Vec<&str> = candidate.split(' ').collect();
         // candidate:<foundation> <component> <transport> <priority> <address> <port> typ host ...
-        let ours = f.len() >= 8 && f[2].eq_ignore_ascii_case("udp") && f[5] == port.to_string() && f[7] == "host";
+        let ours = f.len() >= 8
+            && f[2].eq_ignore_ascii_case("udp")
+            && f[5] == port.to_string()
+            && f[7] == "host";
         if !ours {
             return vec![candidate.to_owned()];
         }
@@ -189,8 +201,13 @@ mod tests {
         let cand = format!("candidate:1 1 udp 2130706431 127.0.0.1 {pc_port} typ host");
         let out = mux.rewrite_candidate(&cand, pc_port);
         assert_eq!(out.len(), mux.ips.len());
-        assert!(out.iter().all(|c| c.contains(&format!(" {mux_port} typ host")) && !c.contains("127.0.0.1")
-            || mux.ips == [IpAddr::from(Ipv4Addr::LOCALHOST)]));
+        assert!(
+            out.iter()
+                .all(
+                    |c| c.contains(&format!(" {mux_port} typ host")) && !c.contains("127.0.0.1")
+                        || mux.ips == [IpAddr::from(Ipv4Addr::LOCALHOST)]
+                )
+        );
         let relay = format!("candidate:2 1 udp 1 10.0.0.1 {pc_port} typ relay");
         assert_eq!(mux.rewrite_candidate(&relay, pc_port), vec![relay]);
         mux.register("srv", pc_port);
@@ -203,17 +220,31 @@ mod tests {
         assert_eq!(stun_local_ufrag(&stun), Some("srv"));
 
         let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        remote.send_to(&stun, ("127.0.0.1", mux_port)).await.unwrap();
+        remote
+            .send_to(&stun, ("127.0.0.1", mux_port))
+            .await
+            .unwrap();
         let mut buf = [0u8; 64];
-        let (n, proxy) = tokio::time::timeout(Duration::from_secs(2), pc.recv_from(&mut buf)).await.unwrap().unwrap();
+        let (n, proxy) = tokio::time::timeout(Duration::from_secs(2), pc.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&buf[..n], &stun[..]);
         pc.send_to(b"reply", proxy).await.unwrap();
-        let (n, from) = tokio::time::timeout(Duration::from_secs(2), remote.recv_from(&mut buf)).await.unwrap().unwrap();
+        let (n, from) = tokio::time::timeout(Duration::from_secs(2), remote.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&buf[..n], b"reply");
         assert_eq!(from.port(), mux_port);
 
         let sdp = format!("v=0\r\na=ice-ufrag:srv\r\na={cand}\r\n");
         assert_eq!(sdp_ufrag(&sdp), Some("srv"));
-        assert_eq!(mux.rewrite_sdp(&sdp, pc_port).matches(&format!(" {mux_port} typ host\r\n")).count(), mux.ips.len());
+        assert_eq!(
+            mux.rewrite_sdp(&sdp, pc_port)
+                .matches(&format!(" {mux_port} typ host\r\n"))
+                .count(),
+            mux.ips.len()
+        );
     }
 }

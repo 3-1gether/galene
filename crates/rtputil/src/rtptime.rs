@@ -75,8 +75,7 @@ pub fn time_to_jiffies(tm: Instant) -> u64 {
 pub fn ntp_to_time(ntp: u64) -> SystemTime {
     let sec = ntp >> 32;
     let frac = ntp & 0xFFFF_FFFF;
-    let nanos = i128::from(sec) * NANOS_PER_SEC as i128
-        + i128::from((frac * 1_000_000_000) >> 32)
+    let nanos = i128::from(sec) * NANOS_PER_SEC as i128 + i128::from((frac * 1_000_000_000) >> 32)
         - NTP_UNIX_OFFSET_NANOS;
     if nanos >= 0 {
         UNIX_EPOCH + Duration::from_nanos(nanos as u64)
@@ -150,7 +149,10 @@ mod tests {
             1_000_000_000 * 10_000_000 / u64::from(JIFFIES_PER_SEC),
         ));
         let d = jiffies() - c;
-        assert!(!differs(d, 10_000_000, 1_000_000), "expected 10000000, got {d}");
+        assert!(
+            !differs(d, 10_000_000, 1_000_000),
+            "expected 10000000, got {d}"
+        );
     }
 
     #[test]
@@ -160,9 +162,7 @@ mod tests {
         let now2 = ntp_to_time(ntp);
         let ntp2 = time_to_ntp(now2);
 
-        let diff1 = now
-            .duration_since(now2)
-            .unwrap_or_else(|e| e.duration());
+        let diff1 = now.duration_since(now2).unwrap_or_else(|e| e.duration());
         assert!(diff1 <= Duration::from_nanos(1), "{now:?} {now2:?}");
 
         let diff2 = (ntp2.wrapping_sub(ntp) as i64).unsigned_abs();

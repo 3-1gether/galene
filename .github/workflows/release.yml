@@ -1,7 +1,7 @@
 name: Release
 
-# Pushing a tag vX.Y.Z (the version in Cargo.toml) tests the workspace, then publishes every
-# crate to crates.io with the CARGO_REGISTRY_TOKEN secret.
+# Pushing a tag vX.Y.Z (the version in Cargo.toml) checks formatting and lints, tests the
+# workspace, then publishes every crate to crates.io with the CARGO_REGISTRY_TOKEN secret.
 on:
   push:
     tags: ['v*']
@@ -24,6 +24,10 @@ jobs:
         with:
           fetch-depth: 0 # the tags, to compare the crates with the one released
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: scripts/release.sh "$TAG"
         env:

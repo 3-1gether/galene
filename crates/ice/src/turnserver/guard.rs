@@ -119,7 +119,10 @@ struct Bucket {
 impl Bucket {
     /// A full bucket.
     fn new(now: Instant) -> Self {
-        Bucket { tokens: f64::INFINITY, at: now }
+        Bucket {
+            tokens: f64::INFINITY,
+            at: now,
+        }
     }
 
     /// Takes a token if there is one, after adding those earned since the last call.
@@ -153,12 +156,18 @@ struct Slot {
 impl Slot {
     /// How long ago the crate made `nonce` for an address here, if it did.
     fn age(&self, nonce: &[u8], now: Instant) -> Option<Duration> {
-        self.nonces.iter().find(|n| *n.1 == *nonce).map(|n| now.duration_since(n.0))
+        self.nonces
+            .iter()
+            .find(|n| *n.1 == *nonce)
+            .map(|n| now.duration_since(n.0))
     }
 
     /// The nonce to hand out, unless it is time for a fresh one.
     fn current(&self, now: Instant) -> Option<&[u8]> {
-        self.nonces.first().filter(|n| now.duration_since(n.0) < ROTATE).map(|n| &*n.1)
+        self.nonces
+            .first()
+            .filter(|n| now.duration_since(n.0) < ROTATE)
+            .map(|n| &*n.1)
     }
 
     fn made(&mut self, nonce: &[u8], now: Instant) {
@@ -213,7 +222,12 @@ impl Relay {
         let named = |t| signed(b).filter(move |a| a.1 == t).map(|a| a.2);
         // whole IPv4 (family 1) or IPv6 addresses: the crate pads one to four bytes with zeros, so
         // a short one would name any of millions of peers
-        let whole = |v: &[u8]| matches!((v.len(), v.get(..2)), (8, Some([0, 1])) | (20, Some([0, 2])));
+        let whole = |v: &[u8]| {
+            matches!(
+                (v.len(), v.get(..2)),
+                (8, Some([0, 1])) | (20, Some([0, 2]))
+            )
+        };
         if named(ATTR_PEER).count() > PEERS_PER_RELAY || !named(ATTR_PEER).all(whole) {
             return false;
         }
@@ -221,11 +235,17 @@ impl Relay {
         peers.retain(|p| p.1 > now);
         // the crate's relays are IPv4 and refuse other peers
         for v in named(ATTR_PEER).filter(|v| v.len() == 8) {
-            hold(&mut peers, [v[4], v[5], v[6], v[7]], now + PERMISSION_LIFETIME);
+            hold(
+                &mut peers,
+                [v[4], v[5], v[6], v[7]],
+                now + PERMISSION_LIFETIME,
+            );
         }
         let mut channels = self.channels.clone();
         channels.retain(|c| c.1 > now);
-        for n in named(ATTR_CHANNEL_NUMBER).filter_map(|v| Some(u16::from_be_bytes([*v.first()?, *v.get(1)?]))) {
+        for n in named(ATTR_CHANNEL_NUMBER)
+            .filter_map(|v| Some(u16::from_be_bytes([*v.first()?, *v.get(1)?])))
+        {
             hold(&mut channels, n, now + CHANNEL_LIFETIME);
         }
         if peers.len() > PEERS_PER_RELAY || channels.len() > CHANNELS_PER_RELAY {
@@ -265,7 +285,11 @@ enum Credentials<'a> {
     Missing,
     /// Issued by the server, with this nonce: the crate goes on if it has it, else asks for a fresh
     /// one (438). Once it has expired, the crate takes it only for the relay it gave for it.
-    Valid { nonce: &'a [u8], user: &'a str, expired: bool },
+    Valid {
+        nonce: &'a [u8],
+        user: &'a str,
+        expired: bool,
+    },
 }
 
 /// What to do with a datagram that came in.
@@ -308,7 +332,15 @@ impl Guard {
     /// and holds at most `max_relays` relays.
     pub(super) fn new(issuer: Arc<Issuer>, own: Vec<IpAddr>, max_relays: usize) -> Self {
         let full = Bucket::new(Instant::now());
-        let slot = |home| Slot { anyone: full, binding: full, given: full, allocations: full, nonces: vec![], holders: vec![], home };
+        let slot = |home| Slot {
+            anyone: full,
+            binding: full,
+            given: full,
+            allocations: full,
+            nonces: vec![],
+            holders: vec![],
+            home,
+        };
         let slots = (0..=SLOTS).map(|i| slot(i == SLOTS)).collect();
         let (relays, allocating) = (HashMap::new(), HashMap::new());
         Guard {
@@ -317,24 +349,48 @@ impl Guard {
             own,
             max_relays,
             hasher: RandomState::new(),
-            state: Mutex::new(State { slots, relays, allocating }),
+            state: Mutex::new(State {
+                slots,
+                relays,
+                allocating,
+            }),
         }
     }
 
     /// What to do with the datagram `b` that came from `from` to the listener `listener`, over
     /// `transport`.
-    pub(super) fn admit(&self, b: &[u8], from: SocketAddr, listener: usize, transport: Transport) -> Verdict {
+    pub(super) fn admit(
+        &self,
+        b: &[u8],
+        from: SocketAddr,
+        listener: usize,
+        transport: Transport,
+    ) -> Verdict {
         self.admit_at(b, from, listener, transport, Instant::now())
     }
 
-    fn admit_at(&self, b: &[u8], from: SocketAddr, listener: usize, transport: Transport, now: Instant) -> Verdict {
+    fn admit_at(
+        &self,
+        b: &[u8],
+        from: SocketAddr,
+        listener: usize,
+        transport: Transport,
+        now: Instant,
+    ) -> Verdict {
         let relayed = || pass(self.holds(listener, from, now));
         match stun_type(b) {
             // the crate answers it, to the address it came from
             Some(BINDING_REQUEST) => {
                 let i = self.slot(from.ip().to_canonical());
-                let limit = if i == SLOTS { ANSWERS_HOME } else { ANSWERS_PER_ADDRESS };
-                pass(transport == Transport::Tcp || self.state.lock().slots[i].binding.take(limit, now))
+                let limit = if i == SLOTS {
+                    ANSWERS_HOME
+                } else {
+                    ANSWERS_PER_ADDRESS
+                };
+                pass(
+                    transport == Transport::Tcp
+                        || self.state.lock().slots[i].binding.take(limit, now),
+                )
             }
             Some(t @ (ALLOCATE | REFRESH | CREATE_PERMISSION | CHANNEL_BIND)) => {
                 self.request(b, t, from, listener, transport, now)
@@ -349,13 +405,22 @@ impl Guard {
     }
 
     /// What to do with the request `b` of type `typ`.
-    fn request(&self, b: &[u8], typ: u16, from: SocketAddr, listener: usize, transport: Transport, now: Instant) -> Verdict {
+    fn request(
+        &self,
+        b: &[u8],
+        typ: u16,
+        from: SocketAddr,
+        listener: usize,
+        transport: Transport,
+        now: Instant,
+    ) -> Verdict {
         let ip = from.ip().to_canonical();
         let i = self.slot(ip);
         let home = i == SLOTS;
         // what a request costs is charged before its integrity is checked, whatever its credentials:
         // past the limits, a flood of them costs no hashing
-        let integrity = attributes(b).any(|a| matches!(a.1, ATTR_INTEGRITY | ATTR_INTEGRITY_SHA256));
+        let integrity =
+            attributes(b).any(|a| matches!(a.1, ATTR_INTEGRITY | ATTR_INTEGRITY_SHA256));
         // whether its answer was charged
         let mut answered = false;
         if integrity && let Some(nonce) = signed(b).find(|a| a.1 == ATTR_NONCE) {
@@ -365,9 +430,13 @@ impl Guard {
                 // given here and maybe still held by the crate: the request goes on only for a relay,
                 // or for one, as below, so it is charged to the relay, or to the address's allocations
                 Some(age) if age < NONCE_LIFETIME => {
-                    let charged = match relays.get_mut(&(listener, from)).filter(|r| r.until > now) {
+                    let charged = match relays.get_mut(&(listener, from)).filter(|r| r.until > now)
+                    {
                         Some(relay) => relay.requests.take(REQUESTS_PER_RELAY, now),
-                        None => typ == ALLOCATE && (home || slot.allocations.take(ALLOCATIONS_PER_ADDRESS, now)),
+                        None => {
+                            typ == ALLOCATE
+                                && (home || slot.allocations.take(ALLOCATIONS_PER_ADDRESS, now))
+                        }
                     };
                     if !charged {
                         return Verdict::Drop;
@@ -384,16 +453,24 @@ impl Guard {
             }
         }
         // the crate refuses it as malformed (400)
-        let Some(credentials) = self.credentials(b) else { return Verdict::Drop };
+        let Some(credentials) = self.credentials(b) else {
+            return Verdict::Drop;
+        };
         let mut state = self.state.lock();
-        let State { slots, relays, allocating } = &mut *state;
+        let State {
+            slots,
+            relays,
+            allocating,
+        } = &mut *state;
         let slot = &mut slots[i];
         let relay = relays.get(&(listener, from)).filter(|r| r.until > now);
         // an expired credential holds only the relay given for it: else the crate asks for another
         let credentials = match credentials {
-            Credentials::Valid { user, expired: true, .. } if relay.is_none_or(|r| *r.user != *user) => {
-                Credentials::Missing
-            }
+            Credentials::Valid {
+                user,
+                expired: true,
+                ..
+            } if relay.is_none_or(|r| *r.user != *user) => Credentials::Missing,
             c => c,
         };
         // the answer's code, and whether the crate may be handed the request to make a fresh
@@ -405,7 +482,8 @@ impl Guard {
                 Some(age) if age < NONCE_LIFETIME && typ == ALLOCATE => {
                     let person = tag(user);
                     let room = |of: &dyn Fn(&Relay) -> bool, share| {
-                        relays.values().filter(|r| r.until > now && of(r)).count() < self.max_relays / share
+                        relays.values().filter(|r| r.until > now && of(r)).count()
+                            < self.max_relays / share
                     };
                     // charged above; the crate gives a client no second relay: it answers this one
                     // again, or refuses it
@@ -422,7 +500,11 @@ impl Guard {
                 }
                 Some(age) if age < NONCE_LIFETIME => {
                     // for a relay, charged above: without one the crate refuses it (437)
-                    return pass(relays.get_mut(&(listener, from)).is_some_and(|r| r.until > now && r.holds(b, now)));
+                    return pass(
+                        relays
+                            .get_mut(&(listener, from))
+                            .is_some_and(|r| r.until > now && r.holds(b, now)),
+                    );
                 }
                 // gone stale: renewed, charged above to a bucket only those who were given it can
                 // drain
@@ -452,10 +534,15 @@ impl Guard {
         }
         let value = |t| signed(b).find(|a| a.1 == t).map(|a| a.2);
         let text = |t| value(t).and_then(|v| std::str::from_utf8(v).ok());
-        let (Some(nonce), Some(user), Some(realm)) = (text(ATTR_NONCE), text(ATTR_USERNAME), text(ATTR_REALM)) else {
+        let (Some(nonce), Some(user), Some(realm)) =
+            (text(ATTR_NONCE), text(ATTR_USERNAME), text(ATTR_REALM))
+        else {
             return None;
         };
-        let algorithms = (value(ATTR_PASSWORD_ALGORITHMS), value(ATTR_PASSWORD_ALGORITHM));
+        let algorithms = (
+            value(ATTR_PASSWORD_ALGORITHMS),
+            value(ATTR_PASSWORD_ALGORITHM),
+        );
         if algorithms != (None, None) && algorithms != (Some(&MD5[..]), Some(&MD5[..])) {
             return None;
         }
@@ -463,15 +550,21 @@ impl Guard {
         // MESSAGE-INTEGRITY
         let verified = |key: &[u8]| match (sha256, sha1) {
             (Some((at, _, tag)), _) => verifies(hmac::HMAC_SHA256, key, b, at, tag),
-            (None, Some((at, _, tag))) => verifies(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key, b, at, tag),
+            (None, Some((at, _, tag))) => {
+                verifies(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key, b, at, tag)
+            }
             (None, None) => false,
         };
-        Some(match (realm == REALM).then(|| self.issuer.key(user)).flatten() {
-            Some((expiry, key)) if verified(&key) => {
-                Credentials::Valid { nonce: nonce.as_bytes(), user, expired: expiry <= unix_now() }
-            }
-            _ => Credentials::Missing,
-        })
+        Some(
+            match (realm == REALM).then(|| self.issuer.key(user)).flatten() {
+                Some((expiry, key)) if verified(&key) => Credentials::Valid {
+                    nonce: nonce.as_bytes(),
+                    user,
+                    expired: expiry <= unix_now(),
+                },
+                _ => Credentials::Missing,
+            },
+        )
     }
 
     /// Whether the address `ip` is at home: this server's own connections, and devices at home
@@ -482,13 +575,21 @@ impl Guard {
 
     /// The slot of the address `ip`; those at home share the last one.
     fn slot(&self, ip: IpAddr) -> usize {
-        if self.home(ip) { SLOTS } else { (self.hasher.hash_one(ip) % SLOTS as u64) as usize }
+        if self.home(ip) {
+            SLOTS
+        } else {
+            (self.hasher.hash_one(ip) % SLOTS as u64) as usize
+        }
     }
 
     /// Whether the crate gave the client at `from` on the listener `listener` a relay that lasts
     /// beyond `now`.
     fn holds(&self, listener: usize, from: SocketAddr, now: Instant) -> bool {
-        self.state.lock().relays.get(&(listener, from)).is_some_and(|r| r.until > now)
+        self.state
+            .lock()
+            .relays
+            .get(&(listener, from))
+            .is_some_and(|r| r.until > now)
     }
 
     /// Whether a TCP client at `from` on the listener `listener` is kept when room is wanted: it
@@ -508,9 +609,15 @@ impl Guard {
         let typ = u16::from_be_bytes([x, y]);
         let value = |t| attributes(b).find(|a| a.1 == t).map(|a| a.2);
         if typ == ALLOCATE_SUCCESS || typ == REFRESH_SUCCESS {
-            let Some(&[l0, l1, l2, l3]) = value(ATTR_LIFETIME) else { return };
+            let Some(&[l0, l1, l2, l3]) = value(ATTR_LIFETIME) else {
+                return;
+            };
             let until = now + Duration::from_secs(u32::from_be_bytes([l0, l1, l2, l3]).into());
-            let State { slots, relays, allocating } = &mut *self.state.lock();
+            let State {
+                slots,
+                relays,
+                allocating,
+            } = &mut *self.state.lock();
             let key = (listener, to);
             if until == now {
                 relays.remove(&key);
@@ -526,14 +633,31 @@ impl Guard {
                 let ip = to.ip().to_canonical();
                 let slot = self.slot(ip);
                 // for the credential of the Allocate it answers
-                let user = allocating.get(&listener).filter(|a| a.0 == to).map(|a| a.1.clone()).unwrap_or_default();
+                let user = allocating
+                    .get(&listener)
+                    .filter(|a| a.0 == to)
+                    .map(|a| a.1.clone())
+                    .unwrap_or_default();
                 let relayed = value(ATTR_RELAYED).and_then(ipv4);
                 let (requests, peers, channels) = (Bucket::new(now), Vec::new(), Vec::new());
                 // the crate answers an Allocate again for the relay it gave; one given since the last
                 // ended is another's
                 match relays.get_mut(&key).filter(|r| r.until > now) {
                     Some(r) => r.until = until,
-                    None => _ = relays.insert(key, Relay { slot, user, relayed, until, requests, peers, channels }),
+                    None => {
+                        _ = relays.insert(
+                            key,
+                            Relay {
+                                slot,
+                                user,
+                                relayed,
+                                until,
+                                requests,
+                                peers,
+                                channels,
+                            },
+                        )
+                    }
                 }
                 slots[slot].held(ip, until, now);
             }
@@ -549,15 +673,23 @@ impl Guard {
     /// Forgets the relay at `relayed` of the client at `from`, which the crate dropped: one it gives
     /// the client later has another address.
     pub(super) fn closed(&self, from: SocketAddr, relayed: SocketAddr) {
-        self.state.lock().relays.retain(|k, r| k.1 != from || r.relayed != Some(relayed));
+        self.state
+            .lock()
+            .relays
+            .retain(|k, r| k.1 != from || r.relayed != Some(relayed));
     }
 }
 
 /// The address in the XOR-RELAYED-ADDRESS value `v`, if IPv4, as the crate's relays are.
 fn ipv4(v: &[u8]) -> Option<SocketAddr> {
-    let &[_, 1, p0, p1, a, b, c, d] = v else { return None };
+    let &[_, 1, p0, p1, a, b, c, d] = v else {
+        return None;
+    };
     let port = u16::from_be_bytes([p0 ^ COOKIE[0], p1 ^ COOKIE[1]]);
-    Some(SocketAddr::from(([a ^ COOKIE[0], b ^ COOKIE[1], c ^ COOKIE[2], d ^ COOKIE[3]], port)))
+    Some(SocketAddr::from((
+        [a ^ COOKIE[0], b ^ COOKIE[1], c ^ COOKIE[2], d ^ COOKIE[3]],
+        port,
+    )))
 }
 
 /// The type of the STUN message `b`, if it is one the crate decodes: it ignores or logs as an error
@@ -565,7 +697,11 @@ fn ipv4(v: &[u8]) -> Option<SocketAddr> {
 fn stun_type(b: &[u8]) -> Option<u16> {
     let header = b.get(..20)?;
     let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
-    let end = || attributes(b).last().map_or(20, |(at, _, value)| at + 4 + value.len().next_multiple_of(4));
+    let end = || {
+        attributes(b).last().map_or(20, |(at, _, value)| {
+            at + 4 + value.len().next_multiple_of(4)
+        })
+    };
     (header[0] >> 6 == 0 && header[4..8] == COOKIE && b.len() == 20 + length && end() == b.len())
         .then(|| u16::from_be_bytes([header[0], header[1]]))
 }
@@ -576,7 +712,11 @@ fn attributes(b: &[u8]) -> impl Iterator<Item = (usize, u16, &[u8])> {
     std::iter::from_fn(move || {
         let header = b.get(at..at + 4)?;
         let len = usize::from(u16::from_be_bytes([header[2], header[3]]));
-        let attribute = (at, u16::from_be_bytes([header[0], header[1]]), b.get(at + 4..at + 4 + len)?);
+        let attribute = (
+            at,
+            u16::from_be_bytes([header[0], header[1]]),
+            b.get(at + 4..at + 4 + len)?,
+        );
         at += 4 + len.next_multiple_of(4);
         Some(attribute)
     })
@@ -600,7 +740,9 @@ fn verifies(algorithm: hmac::Algorithm, key: &[u8], b: &[u8], at: usize, tag: &[
 /// carrying `nonce` (its `respond_with_nonce`).
 fn challenge(b: &[u8], code: u8, nonce: &[u8]) -> Vec<u8> {
     // the request's method and transaction, of the error response class
-    let mut m = (u16::from_be_bytes([b[0], b[1]]) | 0x0110).to_be_bytes().to_vec();
+    let mut m = (u16::from_be_bytes([b[0], b[1]]) | 0x0110)
+        .to_be_bytes()
+        .to_vec();
     m.extend([0, 0]);
     m.extend(&b[4..20]);
     let error: [u8; 4] = [0, 0, 4, code];
@@ -642,7 +784,10 @@ impl Conn for Guarded {
     async fn recv_from(&self, buf: &mut [u8]) -> webrtc_util::Result<(usize, SocketAddr)> {
         loop {
             let (n, from) = self.conn.recv_from(buf).await?;
-            match self.guard.admit(&buf[..n], from, self.listener, self.transport) {
+            match self
+                .guard
+                .admit(&buf[..n], from, self.listener, self.transport)
+            {
                 Verdict::Pass => return Ok((n, from)),
                 Verdict::Drop => {}
                 Verdict::Answer(answer) => {
@@ -683,8 +828,9 @@ mod tests {
     use stun::fingerprint::FINGERPRINT;
     use stun::integrity::MessageIntegrity;
     use stun::message::{
-        CLASS_INDICATION, CLASS_REQUEST, CLASS_SUCCESS_RESPONSE, METHOD_ALLOCATE, METHOD_BINDING, METHOD_CHANNEL_BIND,
-        METHOD_CREATE_PERMISSION, METHOD_REFRESH, METHOD_SEND, Message, MessageType, Method, Setter,
+        CLASS_INDICATION, CLASS_REQUEST, CLASS_SUCCESS_RESPONSE, METHOD_ALLOCATE, METHOD_BINDING,
+        METHOD_CHANNEL_BIND, METHOD_CREATE_PERMISSION, METHOD_REFRESH, METHOD_SEND, Message,
+        MessageType, Method, Setter,
     };
     use stun::textattrs::TextAttribute;
     use tokio::net::UdpSocket;
@@ -702,8 +848,10 @@ mod tests {
     use crate::IceServer;
 
     /// The tests' credentials, and alice's.
-    static ISSUER: std::sync::LazyLock<Arc<Issuer>> = std::sync::LazyLock::new(|| Arc::new(Issuer::new().unwrap()));
-    static ALICE: std::sync::LazyLock<(String, String)> = std::sync::LazyLock::new(|| issued(Holder::User("alice"), 3600));
+    static ISSUER: std::sync::LazyLock<Arc<Issuer>> =
+        std::sync::LazyLock::new(|| Arc::new(Issuer::new().unwrap()));
+    static ALICE: std::sync::LazyLock<(String, String)> =
+        std::sync::LazyLock::new(|| issued(Holder::User("alice"), 3600));
 
     /// A credential for `who` that expires `secs` from now, or ago if negative.
     fn issued(who: Holder, secs: i64) -> (String, String) {
@@ -741,10 +889,14 @@ mod tests {
         password: &str,
         nonce: &str,
     ) -> Vec<u8> {
-        attributes.push(Box::new(TextAttribute::new(attr::ATTR_USERNAME, user.into())));
+        attributes.push(Box::new(TextAttribute::new(
+            attr::ATTR_USERNAME,
+            user.into(),
+        )));
         attributes.push(Box::new(TextAttribute::new(attr::ATTR_REALM, realm.into())));
         attributes.push(Box::new(TextAttribute::new(attr::ATTR_NONCE, nonce.into())));
-        let integrity = MessageIntegrity::new_long_term_integrity(user.into(), realm.into(), password.into());
+        let integrity =
+            MessageIntegrity::new_long_term_integrity(user.into(), realm.into(), password.into());
         attributes.push(Box::new(integrity));
         attributes.push(Box::new(FINGERPRINT));
         build(MessageType::new(method, CLASS_REQUEST), attributes)
@@ -793,14 +945,23 @@ mod tests {
 
     /// The crate's answer to an Allocate or a Refresh, for a relay of `lifetime` seconds.
     fn granted(method: Method, lifetime: u64) -> Vec<u8> {
-        build(MessageType::new(method, CLASS_SUCCESS_RESPONSE), vec![Box::new(Lifetime(Duration::from_secs(lifetime)))])
+        build(
+            MessageType::new(method, CLASS_SUCCESS_RESPONSE),
+            vec![Box::new(Lifetime(Duration::from_secs(lifetime)))],
+        )
     }
 
     /// The crate's answer to an Allocate, for a relay at `relayed`.
     fn granted_at(relayed: SocketAddr) -> Vec<u8> {
         let lifetime = Box::new(Lifetime(Duration::from_secs(600)));
-        let at = Box::new(RelayedAddress { ip: relayed.ip(), port: relayed.port() });
-        build(MessageType::new(METHOD_ALLOCATE, CLASS_SUCCESS_RESPONSE), vec![at, lifetime])
+        let at = Box::new(RelayedAddress {
+            ip: relayed.ip(),
+            port: relayed.port(),
+        });
+        build(
+            MessageType::new(METHOD_ALLOCATE, CLASS_SUCCESS_RESPONSE),
+            vec![at, lifetime],
+        )
     }
 
     /// The code of the error response `b`.
@@ -826,7 +987,10 @@ mod tests {
     #[test]
     fn messages_as_the_crate_reads_them() {
         assert_eq!(stun_type(&bare(METHOD_ALLOCATE)), Some(ALLOCATE));
-        assert_eq!(stun_type(&signed(METHOD_REFRESH, vec![], "n")), Some(REFRESH));
+        assert_eq!(
+            stun_type(&signed(METHOD_REFRESH, vec![], "n")),
+            Some(REFRESH)
+        );
         assert_eq!(stun_type(&[0x40, 0, 0, 4, 1, 2, 3, 4]), None, "ChannelData");
         let mut cookie = bare(METHOD_ALLOCATE);
         cookie[4] ^= 1;
@@ -836,16 +1000,33 @@ mod tests {
         assert_eq!(stun_type(&longer), None, "more than its length says");
         let mut overrun = signed(METHOD_REFRESH, vec![], "n");
         overrun[22..24].copy_from_slice(&1000u16.to_be_bytes());
-        assert_eq!(stun_type(&overrun), None, "an attribute overrunning the message");
+        assert_eq!(
+            stun_type(&overrun),
+            None,
+            "an attribute overrunning the message"
+        );
 
         let g = guard();
-        let valid = Some(Credentials::Valid { nonce: b"n", user: &ALICE.0, expired: false });
+        let valid = Some(Credentials::Valid {
+            nonce: b"n",
+            user: &ALICE.0,
+            expired: false,
+        });
         let missing = Some(Credentials::Missing);
         assert_eq!(g.credentials(&bare(METHOD_ALLOCATE)), missing);
         assert_eq!(g.credentials(&signed(METHOD_ALLOCATE, vec![], "n")), valid);
-        let by = |user, realm, password| request_by(user, METHOD_ALLOCATE, vec![], realm, password, "n");
-        assert_eq!(g.credentials(&by(&ALICE.0, REALM, "guess")), missing, "a wrong password");
-        assert_eq!(g.credentials(&by(&ALICE.0, "other.example", &ALICE.1)), missing, "another realm");
+        let by =
+            |user, realm, password| request_by(user, METHOD_ALLOCATE, vec![], realm, password, "n");
+        assert_eq!(
+            g.credentials(&by(&ALICE.0, REALM, "guess")),
+            missing,
+            "a wrong password"
+        );
+        assert_eq!(
+            g.credentials(&by(&ALICE.0, "other.example", &ALICE.1)),
+            missing,
+            "another realm"
+        );
         // the credential all clients shared before, made up, malformed, or forged from alice's
         let (expiry, tag) = ALICE.0.split_once(':').unwrap();
         let later = format!("{}:{tag}", expiry.parse::<u64>().unwrap() + 86400);
@@ -855,39 +1036,87 @@ mod tests {
         for user in ["galene", "eve", &short, &plus, &later, &bobs] {
             assert_eq!(g.credentials(&by(user, REALM, &ALICE.1)), missing, "{user}");
         }
-        assert_eq!(g.credentials(&allocate_by(&bob, "n")), Some(Credentials::Valid { nonce: b"n", user: &bob.0, expired: false }));
+        assert_eq!(
+            g.credentials(&allocate_by(&bob, "n")),
+            Some(Credentials::Valid {
+                nonce: b"n",
+                user: &bob.0,
+                expired: false
+            })
+        );
         let expired = issued(Holder::User("alice"), 0);
         let user = &expired.0;
-        assert_eq!(g.credentials(&allocate_by(&expired, "n")), Some(Credentials::Valid { nonce: b"n", user, expired: true }));
+        assert_eq!(
+            g.credentials(&allocate_by(&expired, "n")),
+            Some(Credentials::Valid {
+                nonce: b"n",
+                user,
+                expired: true
+            })
+        );
         let mut tampered = signed(METHOD_REFRESH, vec![], "n");
         tampered[8] ^= 1;
         assert_eq!(g.credentials(&tampered), missing);
         let key = alice_key();
         let mut b = sha256(by(&ALICE.0, REALM, "guess"), &key);
-        assert_eq!(g.credentials(&b), valid, "MESSAGE-INTEGRITY-SHA256 in place of MESSAGE-INTEGRITY");
+        assert_eq!(
+            g.credentials(&b),
+            valid,
+            "MESSAGE-INTEGRITY-SHA256 in place of MESSAGE-INTEGRITY"
+        );
         let last = b.len() - 1;
         b[last] ^= 1;
         assert_eq!(g.credentials(&b), missing);
         let algorithms = |algorithm: [u8; 4]| {
-            vec![raw(ATTR_PASSWORD_ALGORITHMS, &MD5), raw(ATTR_PASSWORD_ALGORITHM, &algorithm)]
+            vec![
+                raw(ATTR_PASSWORD_ALGORITHMS, &MD5),
+                raw(ATTR_PASSWORD_ALGORITHM, &algorithm),
+            ]
         };
-        assert_eq!(g.credentials(&signed(METHOD_ALLOCATE, algorithms(MD5), "n")), valid, "MD5 asked for");
+        assert_eq!(
+            g.credentials(&signed(METHOD_ALLOCATE, algorithms(MD5), "n")),
+            valid,
+            "MD5 asked for"
+        );
 
         // what the crate refuses as malformed: no nonce, a username after the integrity attribute
         // (which it doesn't read), text that isn't UTF-8, a password algorithm it doesn't offer
         let integrity = || {
-            Box::new(MessageIntegrity::new_long_term_integrity(ALICE.0.clone(), REALM.into(), ALICE.1.clone()))
-                as Box<dyn Setter>
+            Box::new(MessageIntegrity::new_long_term_integrity(
+                ALICE.0.clone(),
+                REALM.into(),
+                ALICE.1.clone(),
+            )) as Box<dyn Setter>
         };
         let text = |t, v: &str| raw(t, v.as_bytes());
         let typ = MessageType::new(METHOD_ALLOCATE, CLASS_REQUEST);
         for b in [
-            build(typ, vec![text(ATTR_USERNAME, &ALICE.0), text(ATTR_REALM, REALM), integrity()]),
             build(
                 typ,
-                vec![text(ATTR_REALM, REALM), text(ATTR_NONCE, "n"), integrity(), text(ATTR_USERNAME, &ALICE.0)],
+                vec![
+                    text(ATTR_USERNAME, &ALICE.0),
+                    text(ATTR_REALM, REALM),
+                    integrity(),
+                ],
             ),
-            build(typ, vec![raw(ATTR_USERNAME, &[0xff]), text(ATTR_REALM, REALM), text(ATTR_NONCE, "n"), integrity()]),
+            build(
+                typ,
+                vec![
+                    text(ATTR_REALM, REALM),
+                    text(ATTR_NONCE, "n"),
+                    integrity(),
+                    text(ATTR_USERNAME, &ALICE.0),
+                ],
+            ),
+            build(
+                typ,
+                vec![
+                    raw(ATTR_USERNAME, &[0xff]),
+                    text(ATTR_REALM, REALM),
+                    text(ATTR_NONCE, "n"),
+                    integrity(),
+                ],
+            ),
             signed(METHOD_ALLOCATE, algorithms([0, 2, 0, 0]), "n"),
         ] {
             assert_eq!(g.credentials(&b), None);
@@ -905,10 +1134,12 @@ mod tests {
         let server = turn::server::Server::new(turn::server::config::ServerConfig {
             conn_configs: vec![turn::server::config::ConnConfig {
                 conn: Arc::new(udp),
-                relay_addr_generator: Box::new(turn::relay::relay_none::RelayAddressGeneratorNone {
-                    address: "127.0.0.1".into(),
-                    net: Arc::new(webrtc_util::vnet::net::Net::new(None)),
-                }),
+                relay_addr_generator: Box::new(
+                    turn::relay::relay_none::RelayAddressGeneratorNone {
+                        address: "127.0.0.1".into(),
+                        net: Arc::new(webrtc_util::vnet::net::Net::new(None)),
+                    },
+                ),
             }],
             realm: REALM.into(),
             auth_handler: Arc::new(Auth(ISSUER.clone())),
@@ -923,7 +1154,10 @@ mod tests {
         let ask = async |b: &[u8]| {
             client.send(b).await.unwrap();
             let mut buf = [0u8; 1500];
-            let n = tokio::time::timeout(Duration::from_millis(500), client.recv(&mut buf)).await.ok()?.ok()?;
+            let n = tokio::time::timeout(Duration::from_millis(500), client.recv(&mut buf))
+                .await
+                .ok()?
+                .ok()?;
             Some(buf[..n].to_vec())
         };
         let g = Guard::new(ISSUER.clone(), vec![], 1024);
@@ -933,52 +1167,107 @@ mod tests {
         assert_eq!(g.admit(&first, me, 0, Udp), Verdict::Pass);
         let answer = ask(&first).await.unwrap();
         g.sent(&answer, me, 0);
-        let nonce = std::str::from_utf8(nonce_of(&answer).unwrap()).unwrap().to_owned();
-        let transport = || vec![Box::new(RequestedTransport { protocol: PROTO_UDP }) as Box<dyn Setter>];
+        let nonce = std::str::from_utf8(nonce_of(&answer).unwrap())
+            .unwrap()
+            .to_owned();
+        let transport = || {
+            vec![Box::new(RequestedTransport {
+                protocol: PROTO_UDP,
+            }) as Box<dyn Setter>]
+        };
         // Allocates: a request for a relay, which the client doesn't have, is dropped before its
         // credentials are checked
-        let by = |user, realm, password| request_by(user, METHOD_ALLOCATE, vec![], realm, password, &nonce);
+        let by = |user, realm, password| {
+            request_by(user, METHOD_ALLOCATE, vec![], realm, password, &nonce)
+        };
         let no_nonce = build(
             MessageType::new(METHOD_REFRESH, CLASS_REQUEST),
             vec![
                 raw(ATTR_USERNAME, ALICE.0.as_bytes()),
                 raw(ATTR_REALM, REALM.as_bytes()),
-                Box::new(MessageIntegrity::new_long_term_integrity(ALICE.0.clone(), REALM.into(), ALICE.1.clone())),
+                Box::new(MessageIntegrity::new_long_term_integrity(
+                    ALICE.0.clone(),
+                    REALM.into(),
+                    ALICE.1.clone(),
+                )),
             ],
         );
         let expired = issued(Holder::User("alice"), -1);
         let forged = format!("{}:{}", unix_now() + 7200, super::tag(&ALICE.0));
         let (answered, passed, dropped) = ('a', 'p', 'd');
         for (what, b, expected) in [
-            ("Binding", build(MessageType::new(METHOD_BINDING, CLASS_REQUEST), vec![]), passed),
+            (
+                "Binding",
+                build(MessageType::new(METHOD_BINDING, CLASS_REQUEST), vec![]),
+                passed,
+            ),
             ("no credentials", bare(METHOD_REFRESH), answered),
             ("a wrong password", by(&ALICE.0, REALM, "guess"), answered),
-            ("another realm", by(&ALICE.0, "other.example", &ALICE.1), answered),
+            (
+                "another realm",
+                by(&ALICE.0, "other.example", &ALICE.1),
+                answered,
+            ),
             ("a made-up user", by("eve", REALM, &ALICE.1), answered),
-            ("the credential all clients shared before", by("galene", REALM, &ALICE.1), answered),
+            (
+                "the credential all clients shared before",
+                by("galene", REALM, &ALICE.1),
+                answered,
+            ),
             ("a forged expiry", by(&forged, REALM, &ALICE.1), answered),
-            ("an expired credential", by(&expired.0, REALM, &expired.1), answered),
-            ("a made-up nonce", signed(METHOD_REFRESH, vec![], "made-up"), answered),
-            ("a made-up nonce, SHA-256", sha256(signed(METHOD_REFRESH, vec![], "made-up"), &key), answered),
+            (
+                "an expired credential",
+                by(&expired.0, REALM, &expired.1),
+                answered,
+            ),
+            (
+                "a made-up nonce",
+                signed(METHOD_REFRESH, vec![], "made-up"),
+                answered,
+            ),
+            (
+                "a made-up nonce, SHA-256",
+                sha256(signed(METHOD_REFRESH, vec![], "made-up"), &key),
+                answered,
+            ),
             ("no nonce", no_nonce, dropped),
-            ("a Refresh without a relay", signed(METHOD_REFRESH, vec![], &nonce), dropped),
-            ("an Allocate", signed(METHOD_ALLOCATE, transport(), &nonce), passed),
+            (
+                "a Refresh without a relay",
+                signed(METHOD_REFRESH, vec![], &nonce),
+                dropped,
+            ),
+            (
+                "an Allocate",
+                signed(METHOD_ALLOCATE, transport(), &nonce),
+                passed,
+            ),
             ("a Refresh", signed(METHOD_REFRESH, vec![], &nonce), passed),
-            ("a Refresh, SHA-256", sha256(signed(METHOD_REFRESH, vec![], &nonce), &key), passed),
+            (
+                "a Refresh, SHA-256",
+                sha256(signed(METHOD_REFRESH, vec![], &nonce), &key),
+                passed,
+            ),
         ] {
             let verdict = g.admit(&b, me, 0, Udp);
             let mut answer = ask(&b).await.expect(what);
             match verdict {
                 Verdict::Answer(a) => {
                     assert_eq!(expected, answered, "{what}");
-                    let at = attributes(&answer).find(|a| a.1 == ATTR_NONCE).expect(what).0;
+                    let at = attributes(&answer)
+                        .find(|a| a.1 == ATTR_NONCE)
+                        .expect(what)
+                        .0;
                     let given = nonce_of(&a).unwrap();
                     answer[at + 4..at + 4 + given.len()].copy_from_slice(given);
                     assert_eq!(a, answer, "{what}");
                 }
                 // the crate answers without a fresh nonce: the guard learns the relay from it
                 v => {
-                    assert_eq!(expected, if v == Verdict::Pass { passed } else { dropped }, "{what}");
+                    assert_eq!(
+                        expected,
+                        if v == Verdict::Pass { passed } else { dropped },
+                        "{what}"
+                    );
                     assert!(nonce_of(&answer).is_none(), "{what}");
                     g.sent(&answer, me, 0);
                 }
@@ -993,11 +1282,20 @@ mod tests {
         let s = Duration::from_secs;
         let mut b = Bucket::new(t);
         let limit = (2.0, 0.5);
-        assert!(b.take(limit, t) && b.take(limit, t) && !b.take(limit, t), "the burst");
+        assert!(
+            b.take(limit, t) && b.take(limit, t) && !b.take(limit, t),
+            "the burst"
+        );
         assert!(!b.take(limit, t + s(1)), "half a token");
-        assert!(b.take(limit, t + s(2)) && !b.take(limit, t + s(2)), "one every two seconds");
+        assert!(
+            b.take(limit, t + s(2)) && !b.take(limit, t + s(2)),
+            "one every two seconds"
+        );
         let later = t + s(100);
-        assert!(b.take(limit, later) && b.take(limit, later) && !b.take(limit, later), "no more than the burst");
+        assert!(
+            b.take(limit, later) && b.take(limit, later) && !b.take(limit, later),
+            "no more than the burst"
+        );
     }
 
     /// However many addresses ask, the crate makes one nonce per slot until it is time for fresh
@@ -1013,7 +1311,12 @@ mod tests {
                 match g.admit_at(&b, from, 0, Udp, now) {
                     Verdict::Pass => {
                         made += 1;
-                        g.sent_at(&challenge(&b, 1, format!("{round}-{i}").as_bytes()), from, 0, now);
+                        g.sent_at(
+                            &challenge(&b, 1, format!("{round}-{i}").as_bytes()),
+                            from,
+                            0,
+                            now,
+                        );
                     }
                     Verdict::Answer(a) => {
                         let state = g.state.lock();
@@ -1024,7 +1327,11 @@ mod tests {
             }
             made
         };
-        let slots = addresses().take(20_000).map(|a| g.slot(a.ip())).collect::<HashSet<_>>().len();
+        let slots = addresses()
+            .take(20_000)
+            .map(|a| g.slot(a.ip()))
+            .collect::<HashSet<_>>()
+            .len();
         assert_eq!(spray(t, 0), slots);
         assert_eq!(spray(t + ROTATE - Duration::from_secs(1), 1), 0);
         assert_eq!(spray(t + ROTATE, 2), slots, "fresh ones");
@@ -1036,19 +1343,28 @@ mod tests {
         let t = Instant::now();
         let a = addr("198.51.100.1:5000");
         let same = |o: &SocketAddr| g.slot(o.ip()) == g.slot(a.ip());
-        let (other, mate) = (addresses().find(|o| !same(o)).unwrap(), addresses().find(same).unwrap());
-        let unknown = addresses().find(|o| !same(o) && g.slot(o.ip()) != g.slot(other.ip())).unwrap();
+        let (other, mate) = (
+            addresses().find(|o| !same(o)).unwrap(),
+            addresses().find(same).unwrap(),
+        );
+        let unknown = addresses()
+            .find(|o| !same(o) && g.slot(o.ip()) != g.slot(other.ip()))
+            .unwrap();
         g.sent_at(&made("given"), a, 0, t);
         g.sent_at(&made("elsewhere"), other, 0, t);
         let allocate = signed(METHOD_ALLOCATE, vec![], "given");
         assert_eq!(g.admit_at(&allocate, a, 0, Udp, t), Verdict::Pass);
         // from another slot, as from a forged address: told to use its own...
-        assert_eq!(g.admit_at(&allocate, other, 0, Udp, t), Verdict::Answer(challenge(&allocate, 38, b"elsewhere")));
+        assert_eq!(
+            g.admit_at(&allocate, other, 0, Udp, t),
+            Verdict::Answer(challenge(&allocate, 38, b"elsewhere"))
+        );
         // ...and not handed to the crate to make one, which would take this one
         assert_eq!(g.admit_at(&allocate, unknown, 0, Udp, t), Verdict::Drop);
         // from the same slot: it shares the address's allocations
         let from = |i: i32| if i % 2 == 0 { mate } else { a };
-        let allocated = (0..600).filter(|&i| g.admit_at(&allocate, from(i), 0, Udp, t) == Verdict::Pass);
+        let allocated =
+            (0..600).filter(|&i| g.admit_at(&allocate, from(i), 0, Udp, t) == Verdict::Pass);
         assert_eq!(allocated.count(), 511);
     }
 
@@ -1062,13 +1378,19 @@ mod tests {
         let later = t + NONCE_LIFETIME;
         // made-up nonces with the credential, from this address or forged as it...
         let made_up = signed(METHOD_REFRESH, vec![], "made-up");
-        let answered = (0..100).filter(|_| matches!(g.admit_at(&made_up, a, 0, Udp, later), Verdict::Answer(_)));
+        let answered = (0..100)
+            .filter(|_| matches!(g.admit_at(&made_up, a, 0, Udp, later), Verdict::Answer(_)));
         assert_eq!(answered.count(), 64);
         // ...don't keep those given the old one from getting the new one
         let renewal = signed(METHOD_REFRESH, vec![], "old");
-        assert_eq!(g.admit_at(&renewal, a, 0, Udp, later), Verdict::Answer(challenge(&renewal, 38, b"new")));
+        assert_eq!(
+            g.admit_at(&renewal, a, 0, Udp, later),
+            Verdict::Answer(challenge(&renewal, 38, b"new"))
+        );
         // with no fresh one to hand out, the crate makes one
-        let b = addresses().find(|o| g.slot(o.ip()) != g.slot(a.ip())).unwrap();
+        let b = addresses()
+            .find(|o| g.slot(o.ip()) != g.slot(a.ip()))
+            .unwrap();
         g.sent_at(&made("old"), b, 0, t);
         assert_eq!(g.admit_at(&renewal, b, 0, Udp, later), Verdict::Pass);
     }
@@ -1081,20 +1403,45 @@ mod tests {
         for from in [a, own] {
             g.sent_at(&made("n"), from, 0, t);
         }
-        let answer = |b: &[u8], from, tcp, now| matches!(g.admit_at(b, from, 0, tcp, now), Verdict::Answer(_));
-        let answered = |b: &[u8], from, n, now| (0..n).filter(|_| answer(b, from, Udp, now)).count();
+        let answer = |b: &[u8], from, tcp, now| {
+            matches!(g.admit_at(b, from, 0, tcp, now), Verdict::Answer(_))
+        };
+        let answered =
+            |b: &[u8], from, n, now| (0..n).filter(|_| answer(b, from, Udp, now)).count();
         let pass = |b: &[u8], from, now| g.admit_at(b, from, 0, Udp, now) == Verdict::Pass;
         let passed = |b: &[u8], from, n, now| (0..n).filter(|_| pass(b, from, now)).count();
-        let (flood, binding) = (bare(METHOD_ALLOCATE), build(MessageType::new(METHOD_BINDING, CLASS_REQUEST), vec![]));
+        let (flood, binding) = (
+            bare(METHOD_ALLOCATE),
+            build(MessageType::new(METHOD_BINDING, CLASS_REQUEST), vec![]),
+        );
         assert_eq!(answered(&flood, a, 100, t), 64, "one address's burst");
-        assert_eq!(passed(&binding, a, 100, t), 64, "Binding from a bucket of its own");
+        assert_eq!(
+            passed(&binding, a, 100, t),
+            64,
+            "Binding from a bucket of its own"
+        );
         let t = t + Duration::from_secs(2);
-        assert_eq!(passed(&binding, a, 100, t) + answered(&flood, a, 100, t), 16, "then four a second each");
+        assert_eq!(
+            passed(&binding, a, 100, t) + answered(&flood, a, 100, t),
+            16,
+            "then four a second each"
+        );
         // over TCP, where an address is real, none is counted
-        assert!((0..1000).all(|_| answer(&flood, a, Tcp, t) && g.admit_at(&binding, a, 0, Tcp, t) == Verdict::Pass));
+        assert!(
+            (0..1000).all(|_| answer(&flood, a, Tcp, t)
+                && g.admit_at(&binding, a, 0, Tcp, t) == Verdict::Pass)
+        );
         let allocate = signed(METHOD_ALLOCATE, vec![], "n");
-        assert_eq!(passed(&allocate, a, 600, t), 512, "allocations by one address");
-        assert_eq!(passed(&allocate, a, 600, t + Duration::from_secs(10)), 160, "then 16 a second");
+        assert_eq!(
+            passed(&allocate, a, 600, t),
+            512,
+            "allocations by one address"
+        );
+        assert_eq!(
+            passed(&allocate, a, 600, t + Duration::from_secs(10)),
+            160,
+            "then 16 a second"
+        );
         // the advertised address, like the home network, has more of both
         assert_eq!(answered(&flood, own, 1100, t), 1024);
         assert_eq!(passed(&allocate, own, 300, t), 300);
@@ -1109,9 +1456,13 @@ mod tests {
         let from = |port: u16| addr(&format!("198.51.100.1:{port}"));
         g.sent_at(&made("n"), from(1), 0, t);
         let names: Vec<String> = (0..8).map(|i| format!("user{i}")).collect();
-        let people: Vec<_> = names.iter().map(|n| issued(Holder::User(n), 3600)).collect();
+        let people: Vec<_> = names
+            .iter()
+            .map(|n| issued(Holder::User(n), 3600))
+            .collect();
         let allocated = |person: usize, port: u16, tcp, now| {
-            let ok = g.admit_at(&allocate_by(&people[person], "n"), from(port), 0, tcp, now) == Verdict::Pass;
+            let ok = g.admit_at(&allocate_by(&people[person], "n"), from(port), 0, tcp, now)
+                == Verdict::Pass;
             if ok {
                 g.sent_at(&granted(METHOD_ALLOCATE, 600), from(port), 0, now);
             }
@@ -1120,8 +1471,10 @@ mod tests {
         // over UDP or TCP, asked for without credentials first
         let relay = |person, port: u16, now| {
             let tcp = if port.is_multiple_of(2) { Tcp } else { Udp };
-            matches!(g.admit_at(&bare(METHOD_ALLOCATE), from(port), 0, tcp, now), Verdict::Answer(_))
-                && allocated(person, port, tcp, now)
+            matches!(
+                g.admit_at(&bare(METHOD_ALLOCATE), from(port), 0, tcp, now),
+                Verdict::Answer(_)
+            ) && allocated(person, port, tcp, now)
         };
         let release = |port, now| g.sent_at(&granted(METHOD_REFRESH, 0), from(port), 0, now);
         // six phones, each a person's, in calls with 24 relays each, joining, restarting ICE twice
@@ -1129,15 +1482,26 @@ mod tests {
         // has its own
         for (round, secs) in [(0, 0), (1, 1), (2, 2), (3, 22), (4, 42), (5, 62)] {
             let now = t + Duration::from_secs(secs);
-            assert!((0..144).all(|k| relay(usize::from(k / 24), 1000 + 200 * round + k, now)), "round {round}");
+            assert!(
+                (0..144).all(|k| relay(usize::from(k / 24), 1000 + 200 * round + k, now)),
+                "round {round}"
+            );
             if round > 0 {
                 (0..144).for_each(|k| release(1000 + 200 * (round - 1) + k, now));
             }
         }
         // past half of the relays, with shares to spare, until one is released
         let t = t + Duration::from_secs(1000);
-        assert_eq!((0..600).filter(|&k| allocated(usize::from(k / 128), 3000 + k, Udp, t)).count(), 512);
-        assert!(!allocated(7, 4000, Udp, t + Duration::from_secs(100)), "with allocations to spare");
+        assert_eq!(
+            (0..600)
+                .filter(|&k| allocated(usize::from(k / 128), 3000 + k, Udp, t))
+                .count(),
+            512
+        );
+        assert!(
+            !allocated(7, 4000, Udp, t + Duration::from_secs(100)),
+            "with allocations to spare"
+        );
         release(3000, t);
         assert!(allocated(7, 4000, Udp, t + Duration::from_secs(100)));
     }
@@ -1148,11 +1512,18 @@ mod tests {
     fn each_person_holds_a_share() {
         let g = guard();
         let t = Instant::now();
-        let (a, b, own) = (addr("198.51.100.1:5000"), addr("198.51.100.2:5000"), addr("203.0.113.1:5000"));
+        let (a, b, own) = (
+            addr("198.51.100.1:5000"),
+            addr("198.51.100.2:5000"),
+            addr("203.0.113.1:5000"),
+        );
         for from in [a, b, own] {
             g.sent_at(&made("n"), from, 0, t);
         }
-        let (bob, server) = (issued(Holder::User("bob"), 3600), issued(Holder::Server, 3600));
+        let (bob, server) = (
+            issued(Holder::User("bob"), 3600),
+            issued(Holder::Server, 3600),
+        );
         let at = |from: SocketAddr, port| SocketAddr::new(from.ip(), port);
         let allocated = |credential, from, relayed: SocketAddr| {
             let ok = g.admit_at(&allocate_by(credential, "n"), from, 0, Udp, t) == Verdict::Pass;
@@ -1163,18 +1534,47 @@ mod tests {
         };
         let relayed = |port| addr(&format!("203.0.113.1:{port}"));
         let count = |credential, from, ports: std::ops::Range<u16>| {
-            ports.filter(|&p| allocated(credential, at(from, p), relayed(p))).count()
+            ports
+                .filter(|&p| allocated(credential, at(from, p), relayed(p)))
+                .count()
         };
-        let even = request_by(&ALICE.0, METHOD_ALLOCATE, vec![raw(ATTR_EVEN_PORT, &[0x80, 0, 0, 0])], REALM, &ALICE.1, "n");
-        assert_eq!(g.admit_at(&even, a, 0, Udp, t), Verdict::Drop, "a second port, held for 30 s");
+        let even = request_by(
+            &ALICE.0,
+            METHOD_ALLOCATE,
+            vec![raw(ATTR_EVEN_PORT, &[0x80, 0, 0, 0])],
+            REALM,
+            &ALICE.1,
+            "n",
+        );
+        assert_eq!(
+            g.admit_at(&even, a, 0, Udp, t),
+            Verdict::Drop,
+            "a second port, held for 30 s"
+        );
         assert_eq!(count(&*ALICE, a, 1000..1100), 100);
-        assert_eq!(count(&*ALICE, b, 1100..1200), 28, "a person's share, from any address");
+        assert_eq!(
+            count(&*ALICE, b, 1100..1200),
+            28,
+            "a person's share, from any address"
+        );
         let again = allocate_by(&ALICE, "n");
-        assert_eq!(g.admit_at(&again, at(a, 1001), 0, Udp, t), Verdict::Pass, "sent again for a relay it has");
-        assert_eq!(count(&bob, a, 2000..2100), 100, "another's, from the same address");
+        assert_eq!(
+            g.admit_at(&again, at(a, 1001), 0, Udp, t),
+            Verdict::Pass,
+            "sent again for a relay it has"
+        );
+        assert_eq!(
+            count(&bob, a, 2000..2100),
+            100,
+            "another's, from the same address"
+        );
         let another = issued(Holder::User("alice"), 7200);
         assert_eq!(count(&another, b, 1200..1210), 0, "with another credential");
-        assert_eq!(count(&server, own, 3000..3300), 300, "the server's own connections");
+        assert_eq!(
+            count(&server, own, 3000..3300),
+            300,
+            "the server's own connections"
+        );
         // room again once the crate drops a relay
         g.closed(at(a, 1000), relayed(1000));
         assert!(allocated(&ALICE, at(b, 1300), relayed(1300)));
@@ -1184,7 +1584,10 @@ mod tests {
         g.sent_at(&granted(METHOD_REFRESH, 0), at(b, 1300), 0, t);
         assert!(allocated(&ALICE, at(b, 1300), since));
         g.closed(at(b, 1300), relayed(1300));
-        assert!(!allocated(&ALICE, at(b, 1302), relayed(1302)), "the one given since is counted");
+        assert!(
+            !allocated(&ALICE, at(b, 1302), relayed(1302)),
+            "the one given since is counted"
+        );
         g.closed(at(b, 1300), since);
         assert!(allocated(&ALICE, at(b, 1302), relayed(1302)));
     }
@@ -1201,13 +1604,26 @@ mod tests {
         let refresh = request_by(&expired.0, METHOD_REFRESH, vec![], REALM, &expired.1, "n");
         let asked = |b: &[u8], from| matches!(g.admit_at(b, from, 0, Udp, t), Verdict::Answer(c) if code(&c) == 401);
         assert!(asked(&allocate_by(&expired, "n"), a), "a relay");
-        assert_eq!(g.admit_at(&refresh, a, 0, Udp, t), Verdict::Drop, "a Refresh without a relay");
+        assert_eq!(
+            g.admit_at(&refresh, a, 0, Udp, t),
+            Verdict::Drop,
+            "a Refresh without a relay"
+        );
         // a relay given for it before it expired
-        g.state.lock().allocating.insert(0, (a, expired.0.clone().into()));
+        g.state
+            .lock()
+            .allocating
+            .insert(0, (a, expired.0.clone().into()));
         g.sent_at(&granted(METHOD_ALLOCATE, 600), a, 0, t);
         assert_eq!(g.admit_at(&refresh, a, 0, Udp, t), Verdict::Pass);
         let other = issued(Holder::User("alice"), -2);
-        assert!(asked(&request_by(&other.0, METHOD_REFRESH, vec![], REALM, &other.1, "n"), a), "another credential");
+        assert!(
+            asked(
+                &request_by(&other.0, METHOD_REFRESH, vec![], REALM, &other.1, "n"),
+                a
+            ),
+            "another credential"
+        );
     }
 
     /// With a nonce given to its address, a request is charged before its integrity is checked,
@@ -1220,22 +1636,44 @@ mod tests {
         let a = addr("198.51.100.1:5000");
         g.sent_at(&made("n"), a, 0, t);
         let guess = |method| request_by(&ALICE.0, method, vec![], REALM, "guess", "n");
-        assert_eq!(g.admit_at(&guess(METHOD_REFRESH), a, 0, Udp, t), Verdict::Drop, "for no relay");
-        assert_eq!(g.admit_at(&allocate_by(&ALICE, "n"), a, 0, Udp, t), Verdict::Pass);
+        assert_eq!(
+            g.admit_at(&guess(METHOD_REFRESH), a, 0, Udp, t),
+            Verdict::Drop,
+            "for no relay"
+        );
+        assert_eq!(
+            g.admit_at(&allocate_by(&ALICE, "n"), a, 0, Udp, t),
+            Verdict::Pass
+        );
         for _ in 0..511 {
             g.admit_at(&guess(METHOD_ALLOCATE), a, 0, Udp, t);
         }
-        assert_eq!(g.admit_at(&allocate_by(&ALICE, "n"), a, 0, Udp, t), Verdict::Drop, "the address's allocations");
+        assert_eq!(
+            g.admit_at(&allocate_by(&ALICE, "n"), a, 0, Udp, t),
+            Verdict::Drop,
+            "the address's allocations"
+        );
         // a relay's requests, and Allocates sent again for it
         let b = addr("198.51.100.2:5000");
         g.sent_at(&made("m"), b, 0, t);
-        g.state.lock().allocating.insert(0, (b, ALICE.0.clone().into()));
+        g.state
+            .lock()
+            .allocating
+            .insert(0, (b, ALICE.0.clone().into()));
         g.sent_at(&granted(METHOD_ALLOCATE, 600), b, 0, t);
         let again = request_by(&ALICE.0, METHOD_ALLOCATE, vec![], REALM, &ALICE.1, "m");
-        assert_eq!((0..40).filter(|_| g.admit_at(&again, b, 0, Udp, t) == Verdict::Pass).count(), 32);
+        assert_eq!(
+            (0..40)
+                .filter(|_| g.admit_at(&again, b, 0, Udp, t) == Verdict::Pass)
+                .count(),
+            32
+        );
         let refresh = request_by(&ALICE.0, METHOD_REFRESH, vec![], REALM, &ALICE.1, "m");
         assert_eq!(g.admit_at(&refresh, b, 0, Udp, t), Verdict::Drop);
-        assert_eq!(g.admit_at(&refresh, b, 0, Udp, t + Duration::from_secs(5)), Verdict::Pass);
+        assert_eq!(
+            g.admit_at(&refresh, b, 0, Udp, t + Duration::from_secs(5)),
+            Verdict::Pass
+        );
     }
 
     /// A relay given to a client at the address and port of one that ended is the new one's.
@@ -1247,14 +1685,22 @@ mod tests {
         let bob = issued(Holder::User("bob"), 3600);
         let given = |user: &str, relayed: u16, now| {
             g.state.lock().allocating.insert(0, (a, user.into()));
-            g.sent_at(&granted_at(addr(&format!("203.0.113.1:{relayed}"))), a, 0, now);
+            g.sent_at(
+                &granted_at(addr(&format!("203.0.113.1:{relayed}"))),
+                a,
+                0,
+                now,
+            );
         };
         given(&ALICE.0, 1000, t);
         given(&ALICE.0, 1000, t + Duration::from_secs(1)); // answered again
         given(&bob.0, 2000, t + Duration::from_secs(700));
         let state = g.state.lock();
         let relay = &state.relays[&(0, a)];
-        assert_eq!((&*relay.user, relay.relayed), (&*bob.0, Some(addr("203.0.113.1:2000"))));
+        assert_eq!(
+            (&*relay.user, relay.relayed),
+            (&*bob.0, Some(addr("203.0.113.1:2000")))
+        );
     }
 
     #[test]
@@ -1264,7 +1710,9 @@ mod tests {
         let own = addr("203.0.113.1:5000");
         // an address outside that hashes where the advertised one would
         let hashed = |ip: IpAddr| g.hasher.hash_one(ip) % SLOTS as u64;
-        let mate = addresses().find(|o| hashed(o.ip()) == hashed(own.ip())).unwrap();
+        let mate = addresses()
+            .find(|o| hashed(o.ip()) == hashed(own.ip()))
+            .unwrap();
         for from in [mate, own] {
             g.sent_at(&made("n"), from, 0, t);
         }
@@ -1272,7 +1720,11 @@ mod tests {
         let answer = |from| matches!(g.admit_at(&flood, from, 0, Udp, t), Verdict::Answer(_));
         let answered = |from| (0..2000).filter(|_| answer(from)).count();
         assert_eq!(answered(mate), 64);
-        assert_eq!(answered(own), 1024, "a flood from outside leaves home its answers");
+        assert_eq!(
+            answered(own),
+            1024,
+            "a flood from outside leaves home its answers"
+        );
     }
 
     /// A browser's connections all ask at once, and again together: during a spray from forged
@@ -1282,21 +1734,36 @@ mod tests {
         let g = guard();
         let t = Instant::now();
         let a = addr("198.51.100.1:5000");
-        let forged = addresses().find(|o| g.slot(o.ip()) == g.slot(a.ip())).unwrap();
+        let forged = addresses()
+            .find(|o| g.slot(o.ip()) == g.slot(a.ip()))
+            .unwrap();
         g.sent_at(&made("n"), a, 0, t);
         let flood = bare(METHOD_ALLOCATE);
         let answer = |from| matches!(g.admit_at(&flood, from, 0, Udp, t), Verdict::Answer(_));
         let answered = |from, n| (0..n).filter(|_| answer(from)).count();
         assert_eq!(answered(forged, 100), 64, "the spray empties the slot");
         assert_eq!(answered(a, 1), 0);
-        g.sent_at(&granted(METHOD_ALLOCATE, 600), addr("198.51.100.1:5001"), 0, t);
-        assert_eq!(answered(a, 300), 256, "its other connections, from a bucket of their own");
+        g.sent_at(
+            &granted(METHOD_ALLOCATE, 600),
+            addr("198.51.100.1:5001"),
+            0,
+            t,
+        );
+        assert_eq!(
+            answered(a, 300),
+            256,
+            "its other connections, from a bucket of their own"
+        );
         assert_eq!(answered(forged, 1), 0);
         // with a nonce never given: credentials that don't hold, from the same buckets...
         let guess = request_by(&ALICE.0, METHOD_ALLOCATE, vec![], REALM, "guess", "made-up");
         let asked = |b: &[u8], from, t, c| matches!(g.admit_at(b, from, 0, Udp, t), Verdict::Answer(a) if code(&a) == c);
         let t = t + Duration::from_secs(1);
-        assert_eq!((0..10).filter(|_| asked(&guess, forged, t, 401)).count(), 4, "four a second");
+        assert_eq!(
+            (0..10).filter(|_| asked(&guess, forged, t, 401)).count(),
+            4,
+            "four a second"
+        );
         assert!(asked(&guess, a, t, 401));
         // ...and credentials that hold, from the same, before they are hashed
         let t = t + Duration::from_secs(1);
@@ -1315,7 +1782,10 @@ mod tests {
         let t = Instant::now();
         let a = addr("198.51.100.1:5000");
         g.sent_at(&made("n"), a, 0, t);
-        g.state.lock().allocating.insert(0, (a, ALICE.0.clone().into()));
+        g.state
+            .lock()
+            .allocating
+            .insert(0, (a, ALICE.0.clone().into()));
         g.sent_at(&granted(METHOD_ALLOCATE, 600), a, 0, t);
         // from another port of the holder's address
         let flood = addr("198.51.100.1:6000");
@@ -1325,7 +1795,11 @@ mod tests {
         let mut given = g.state.lock().slots[g.slot(a.ip())].given;
         assert!(!given.take(ANSWERS_GIVEN, t), "charged");
         let t = t + Duration::from_secs(1);
-        assert_eq!((0..100).filter(|_| answer(t)).count(), 4, "then four a second");
+        assert_eq!(
+            (0..100).filter(|_| answer(t)).count(),
+            4,
+            "then four a second"
+        );
     }
 
     /// Over TCP too, where answers aren't counted, a request with a nonce not given to its address
@@ -1341,16 +1815,30 @@ mod tests {
         g.sent_at(&made("new"), a, 0, t + ROTATE);
         let t = t + NONCE_LIFETIME;
         let forged = format!("{}:{}", unix_now() + 7777, tag(&ALICE.0));
-        assert!(!ISSUER.keys.lock().contains_key(&forged), "derived for each request");
+        assert!(
+            !ISSUER.keys.lock().contains_key(&forged),
+            "derived for each request"
+        );
         let guess = request_by(&forged, METHOD_REFRESH, vec![], REALM, "guess", "made-up");
         let made_up = signed(METHOD_REFRESH, vec![], "made-up");
         let answer = |b: &[u8], now| matches!(g.admit_at(b, a, 0, Tcp, now), Verdict::Answer(_));
         assert_eq!((0..5000).filter(|_| answer(&guess, t)).count(), 64);
-        assert_eq!((0..5000).filter(|_| answer(&made_up, t)).count(), 0, "with the right password");
+        assert_eq!(
+            (0..5000).filter(|_| answer(&made_up, t)).count(),
+            0,
+            "with the right password"
+        );
         let t = t + Duration::from_secs(1);
-        assert_eq!((0..100).filter(|_| answer(&made_up, t)).count(), 4, "then four a second");
+        assert_eq!(
+            (0..100).filter(|_| answer(&made_up, t)).count(),
+            4,
+            "then four a second"
+        );
         let renewal = signed(METHOD_REFRESH, vec![], "old");
-        assert_eq!(g.admit_at(&renewal, a, 0, Tcp, t), Verdict::Answer(challenge(&renewal, 38, b"new")));
+        assert_eq!(
+            g.admit_at(&renewal, a, 0, Tcp, t),
+            Verdict::Answer(challenge(&renewal, 38, b"new"))
+        );
     }
 
     #[test]
@@ -1362,28 +1850,54 @@ mod tests {
         g.sent_at(&made("n"), a, 0, t);
         let ok = |b: &[u8], listener, now| g.admit_at(b, a, listener, Udp, now) == Verdict::Pass;
         let refresh = signed(METHOD_REFRESH, vec![], "n");
-        assert!(!ok(&refresh, 0, t), "no relay yet: the crate would refuse it");
+        assert!(
+            !ok(&refresh, 0, t),
+            "no relay yet: the crate would refuse it"
+        );
         g.sent_at(&granted(METHOD_ALLOCATE, 3600), a, 0, t);
         assert!(ok(&refresh, 0, t));
         assert!(!ok(&refresh, 1, t), "for one on another listener");
 
-        let peer = |i| Box::new(PeerAddress { ip: Ipv4Addr::new(203, 0, 113, i).into(), port: 9 }) as Box<dyn Setter>;
-        let permit = |peers: Vec<u8>| signed(METHOD_CREATE_PERMISSION, peers.into_iter().map(peer).collect(), "n");
+        let peer = |i| {
+            Box::new(PeerAddress {
+                ip: Ipv4Addr::new(203, 0, 113, i).into(),
+                port: 9,
+            }) as Box<dyn Setter>
+        };
+        let permit = |peers: Vec<u8>| {
+            signed(
+                METHOD_CREATE_PERMISSION,
+                peers.into_iter().map(peer).collect(),
+                "n",
+            )
+        };
         assert!(!ok(&permit((1..=17).collect()), 0, t), "17 peers at once");
         assert!((1..=16).all(|i| ok(&permit(vec![i]), 0, t)));
         assert!(!ok(&permit(vec![17]), 0, t), "a 17th peer");
         assert!(ok(&permit(vec![1, 16]), 0, t), "peers it has");
         let t = t + s(200);
-        let bind = |n: u16| signed(METHOD_CHANNEL_BIND, vec![Box::new(ChannelNumber(0x4000 + n)), peer(1)], "n");
+        let bind = |n: u16| {
+            signed(
+                METHOD_CHANNEL_BIND,
+                vec![Box::new(ChannelNumber(0x4000 + n)), peer(1)],
+                "n",
+            )
+        };
         assert!((0..16).all(|n| ok(&bind(n), 0, t)));
         assert!(!ok(&bind(16), 0, t), "a 17th channel");
         assert!(ok(&bind(0), 0, t), "a channel it has");
         // held as long as the crate holds them: peers 300 s and channels 600 s from when last
         // asked for, peer 1 by the channels
         assert!(!ok(&permit(vec![17]), 0, t + s(99)));
-        assert!(ok(&permit(vec![17]), 0, t + s(100)), "a peer in place of those gone");
+        assert!(
+            ok(&permit(vec![17]), 0, t + s(100)),
+            "a peer in place of those gone"
+        );
         assert!(!ok(&bind(16), 0, t + s(599)));
-        assert!(ok(&bind(16), 0, t + s(600)), "a channel in place of those gone");
+        assert!(
+            ok(&bind(16), 0, t + s(600)),
+            "a channel in place of those gone"
+        );
 
         // the crate pads one to four bytes of address with zeros, so a short one names any of
         // millions of peers; it refuses IPv6 peers itself
@@ -1391,11 +1905,24 @@ mod tests {
         let named = |v: &[u8]| signed(METHOD_CREATE_PERMISSION, vec![raw(ATTR_PEER, v)], "n");
         let ipv6 = [&[0, 2, 0, 9][..], &[0x20, 0x01, 0x0d, 0xb8], &[0; 12]].concat();
         let (ipv4, family) = ([0, 1, 0, 9, 1, 2, 3, 4], [1, 1, 0, 9, 1, 2, 3, 4]);
-        for v in [&ipv4[..7], &ipv4[..5], &ipv4[..3], &ipv4[..1], &family, &ipv6[..8], &ipv6[..19], &ipv4.repeat(3)] {
+        for v in [
+            &ipv4[..7],
+            &ipv4[..5],
+            &ipv4[..3],
+            &ipv4[..1],
+            &family,
+            &ipv6[..8],
+            &ipv6[..19],
+            &ipv4.repeat(3),
+        ] {
             assert!(!ok(&named(v), 0, t), "{v:?}");
         }
         let channel = |v: &[u8]| {
-            signed(METHOD_CHANNEL_BIND, vec![Box::new(ChannelNumber(0x4000)), raw(ATTR_PEER, v)], "n")
+            signed(
+                METHOD_CHANNEL_BIND,
+                vec![Box::new(ChannelNumber(0x4000)), raw(ATTR_PEER, v)],
+                "n",
+            )
         };
         assert!(!ok(&channel(&ipv4[..7]), 0, t));
         assert!(ok(&named(&ipv6), 0, t) && ok(&named(&ipv4), 0, t) && ok(&channel(&ipv4), 0, t));
@@ -1435,7 +1962,10 @@ mod tests {
         let mut other_method = bare(METHOD_ALLOCATE);
         other_method[1] = 0x0a;
         for b in [
-            build(MessageType::new(METHOD_BINDING, CLASS_SUCCESS_RESPONSE), vec![]),
+            build(
+                MessageType::new(METHOD_BINDING, CLASS_SUCCESS_RESPONSE),
+                vec![],
+            ),
             build(MessageType::new(METHOD_BINDING, CLASS_INDICATION), vec![]),
             other_method,
             cookie,
@@ -1449,7 +1979,11 @@ mod tests {
 
     /// A TURN server on a free port, and alice's credential.
     async fn server() -> (crate::TurnServer, IceServer, u16) {
-        let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         let ts = crate::TurnServer::new(&format!("127.0.0.1:{port}"));
         ts.start().await.unwrap();
         let alice = ts.credential(Holder::User("alice")).unwrap();
@@ -1460,7 +1994,10 @@ mod tests {
     async fn ask(udp: &UdpSocket, b: &[u8]) -> Option<Vec<u8>> {
         udp.send(b).await.unwrap();
         let mut buf = [0u8; 1500];
-        let n = tokio::time::timeout(Duration::from_millis(500), udp.recv(&mut buf)).await.ok()?.ok()?;
+        let n = tokio::time::timeout(Duration::from_millis(500), udp.recv(&mut buf))
+            .await
+            .ok()?
+            .ok()?;
         Some(buf[..n].to_vec())
     }
 
@@ -1471,7 +2008,9 @@ mod tests {
     }
 
     fn succeeded(answer: &Option<Vec<u8>>) -> bool {
-        answer.as_ref().is_some_and(|b| u16::from_be_bytes([b[0], b[1]]) & 0x0110 == 0x0100)
+        answer
+            .as_ref()
+            .is_some_and(|b| u16::from_be_bytes([b[0], b[1]]) & 0x0110 == 0x0100)
     }
 
     /// A nonce taken from one address gets no relay from others, as from forged addresses.
@@ -1480,9 +2019,20 @@ mod tests {
         let (ts, alice, port) = server().await;
         let given = socket("127.0.0.2:0", port).await;
         let nonce = ask(&given, &bare(METHOD_ALLOCATE)).await.unwrap();
-        let nonce = std::str::from_utf8(nonce_of(&nonce).unwrap()).unwrap().to_owned();
-        let transport = vec![Box::new(RequestedTransport { protocol: PROTO_UDP }) as Box<dyn Setter>];
-        let allocate = request_by(&alice.username, METHOD_ALLOCATE, transport, REALM, &alice.credential, &nonce);
+        let nonce = std::str::from_utf8(nonce_of(&nonce).unwrap())
+            .unwrap()
+            .to_owned();
+        let transport = vec![Box::new(RequestedTransport {
+            protocol: PROTO_UDP,
+        }) as Box<dyn Setter>];
+        let allocate = request_by(
+            &alice.username,
+            METHOD_ALLOCATE,
+            transport,
+            REALM,
+            &alice.credential,
+            &nonce,
+        );
         let mut relays = 0;
         for i in 10..18 {
             let forged = socket(&format!("127.0.0.{i}:0"), port).await;
@@ -1491,12 +2041,18 @@ mod tests {
             // with a nonce made for its slot, it is told to use that one
             ask(&forged, &bare(METHOD_ALLOCATE)).await.unwrap();
             let answer = ask(&forged, &allocate).await;
-            assert!(answer.as_ref().is_some_and(|b| nonce_of(b).is_some()), "told to use its own");
+            assert!(
+                answer.as_ref().is_some_and(|b| nonce_of(b).is_some()),
+                "told to use its own"
+            );
             relays += usize::from(succeeded(&answer));
         }
         // none, unless an address shares the slot of 127.0.0.2 (one chance in 4,096 each)
         assert!(relays <= 2, "{relays} relays");
-        assert!(succeeded(&ask(&given, &allocate).await), "from the address it was given to");
+        assert!(
+            succeeded(&ask(&given, &allocate).await),
+            "from the address it was given to"
+        );
         ts.stop().await.unwrap();
     }
 
@@ -1506,18 +2062,48 @@ mod tests {
         let (ts, alice, port) = server().await;
         let udp = socket("127.0.0.2:0", port).await;
         let nonce = ask(&udp, &bare(METHOD_ALLOCATE)).await.unwrap();
-        let nonce = std::str::from_utf8(nonce_of(&nonce).unwrap()).unwrap().to_owned();
-        let request = |method, attributes| request_by(&alice.username, method, attributes, REALM, &alice.credential, &nonce);
-        let transport = vec![Box::new(RequestedTransport { protocol: PROTO_UDP }) as Box<dyn Setter>];
-        assert!(succeeded(&ask(&udp, &request(METHOD_ALLOCATE, transport)).await));
+        let nonce = std::str::from_utf8(nonce_of(&nonce).unwrap())
+            .unwrap()
+            .to_owned();
+        let request = |method, attributes| {
+            request_by(
+                &alice.username,
+                method,
+                attributes,
+                REALM,
+                &alice.credential,
+                &nonce,
+            )
+        };
+        let transport = vec![Box::new(RequestedTransport {
+            protocol: PROTO_UDP,
+        }) as Box<dyn Setter>];
+        assert!(succeeded(
+            &ask(&udp, &request(METHOD_ALLOCATE, transport)).await
+        ));
         let permit = |peers: std::ops::RangeInclusive<u8>| {
-            let peer = |i| PeerAddress { ip: Ipv4Addr::new(203, 0, 113, i).into(), port: 9 };
-            request(METHOD_CREATE_PERMISSION, peers.map(|i| Box::new(peer(i)) as Box<dyn Setter>).collect())
+            let peer = |i| PeerAddress {
+                ip: Ipv4Addr::new(203, 0, 113, i).into(),
+                port: 9,
+            };
+            request(
+                METHOD_CREATE_PERMISSION,
+                peers
+                    .map(|i| Box::new(peer(i)) as Box<dyn Setter>)
+                    .collect(),
+            )
         };
         assert_eq!(ask(&udp, &permit(1..=17)).await, None);
         // 16 peers of three address bytes each, which the crate would pad with zeros and hold
         let short = |i| raw(ATTR_PEER, &[0, 1, 0, 9, 203, 0, i]);
-        assert_eq!(ask(&udp, &request(METHOD_CREATE_PERMISSION, (1..=16).map(short).collect())).await, None);
+        assert_eq!(
+            ask(
+                &udp,
+                &request(METHOD_CREATE_PERMISSION, (1..=16).map(short).collect())
+            )
+            .await,
+            None
+        );
         assert!(succeeded(&ask(&udp, &permit(1..=16)).await));
         assert_eq!(ask(&udp, &permit(17..=17)).await, None);
         assert!(succeeded(&ask(&udp, &permit(16..=16)).await));
@@ -1527,14 +2113,24 @@ mod tests {
     /// The nonce a server on `port` gives the address of `udp`.
     async fn nonce(udp: &UdpSocket) -> String {
         let answer = ask(udp, &bare(METHOD_ALLOCATE)).await.unwrap();
-        std::str::from_utf8(nonce_of(&answer).unwrap()).unwrap().to_owned()
+        std::str::from_utf8(nonce_of(&answer).unwrap())
+            .unwrap()
+            .to_owned()
     }
 
     /// Whether `credential` gets a relay through `udp`, with `nonce`.
     async fn relay_for(udp: &UdpSocket, credential: &(String, String), nonce: &str) -> bool {
-        let transport = vec![Box::new(RequestedTransport { protocol: PROTO_UDP }) as Box<dyn Setter>];
+        let transport = vec![Box::new(RequestedTransport {
+            protocol: PROTO_UDP,
+        }) as Box<dyn Setter>];
         let (user, password) = credential;
-        succeeded(&ask(udp, &request_by(user, METHOD_ALLOCATE, transport, REALM, password, nonce)).await)
+        succeeded(
+            &ask(
+                udp,
+                &request_by(user, METHOD_ALLOCATE, transport, REALM, password, nonce),
+            )
+            .await,
+        )
     }
 
     /// Against a running server: a person gets their share of relays from any address, then none,
@@ -1545,14 +2141,28 @@ mod tests {
         let (ts, _, port) = server().await;
         let issued = |who, secs: i64| {
             let issuer = ts.issuer.lock();
-            issuer.as_ref().unwrap().0.issue(who, unix_now().saturating_add_signed(secs))
+            issuer
+                .as_ref()
+                .unwrap()
+                .0
+                .issue(who, unix_now().saturating_add_signed(secs))
         };
-        let (alice, bob) = (issued(Holder::User("alice"), 3600), issued(Holder::User("bob"), 3600));
-        let (two, three) = (socket("127.0.0.2:0", port).await, socket("127.0.0.3:0", port).await);
+        let (alice, bob) = (
+            issued(Holder::User("alice"), 3600),
+            issued(Holder::User("bob"), 3600),
+        );
+        let (two, three) = (
+            socket("127.0.0.2:0", port).await,
+            socket("127.0.0.3:0", port).await,
+        );
         let (n2, n3) = (nonce(&two).await, nonce(&three).await);
         let mut held = Vec::new();
         for i in 0..128 {
-            let (from, nonce) = if i % 2 == 0 { ("127.0.0.2:0", &n2) } else { ("127.0.0.3:0", &n3) };
+            let (from, nonce) = if i % 2 == 0 {
+                ("127.0.0.2:0", &n2)
+            } else {
+                ("127.0.0.3:0", &n3)
+            };
             let udp = socket(from, port).await;
             assert!(relay_for(&udp, &alice, nonce).await, "relay {i}");
             held.push((udp, nonce.clone()));
@@ -1560,16 +2170,31 @@ mod tests {
         let four = socket("127.0.0.4:0", port).await;
         let n4 = nonce(&four).await;
         assert!(!relay_for(&four, &alice, &n4).await, "past alice's share");
-        assert!(relay_for(&socket("127.0.0.2:0", port).await, &bob, &n2).await, "bob's, from the same address");
+        assert!(
+            relay_for(&socket("127.0.0.2:0", port).await, &bob, &n2).await,
+            "bob's, from the same address"
+        );
         // alice releases one: room for another
         let (udp, n) = &held[0];
         let release = vec![Box::new(Lifetime(Duration::ZERO)) as Box<dyn Setter>];
-        assert!(succeeded(&ask(udp, &request_by(&alice.0, METHOD_REFRESH, release, REALM, &alice.1, n)).await));
+        assert!(succeeded(
+            &ask(
+                udp,
+                &request_by(&alice.0, METHOD_REFRESH, release, REALM, &alice.1, n)
+            )
+            .await
+        ));
         assert!(relay_for(&four, &alice, &n4).await);
 
         let (expiry, tag) = bob.0.split_once(':').unwrap();
-        let forged = (format!("{}:{tag}", expiry.parse::<u64>().unwrap() + 1), bob.1.clone());
-        let elsewhere = (bob.0.clone(), Issuer::new().unwrap().issue(Holder::User("bob"), 0).1);
+        let forged = (
+            format!("{}:{tag}", expiry.parse::<u64>().unwrap() + 1),
+            bob.1.clone(),
+        );
+        let elsewhere = (
+            bob.0.clone(),
+            Issuer::new().unwrap().issue(Holder::User("bob"), 0).1,
+        );
         let wrong_tag = (format!("{expiry}:{}", super::tag(&alice.0)), bob.1.clone());
         for (what, credential) in [
             ("expired", issued(Holder::User("bob"), -1)),
@@ -1581,8 +2206,21 @@ mod tests {
         ] {
             let udp = socket("127.0.0.5:0", port).await;
             let n5 = nonce(&udp).await;
-            let transport = vec![Box::new(RequestedTransport { protocol: PROTO_UDP }) as Box<dyn Setter>];
-            let answer = ask(&udp, &request_by(&credential.0, METHOD_ALLOCATE, transport, REALM, &credential.1, &n5)).await;
+            let transport = vec![Box::new(RequestedTransport {
+                protocol: PROTO_UDP,
+            }) as Box<dyn Setter>];
+            let answer = ask(
+                &udp,
+                &request_by(
+                    &credential.0,
+                    METHOD_ALLOCATE,
+                    transport,
+                    REALM,
+                    &credential.1,
+                    &n5,
+                ),
+            )
+            .await;
             assert_eq!(answer.as_deref().map(code), Some(401), "{what}");
         }
         ts.stop().await.unwrap();

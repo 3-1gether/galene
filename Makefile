@@ -2,7 +2,8 @@
 #
 # Usage: `make <target>`. Run `make help` for the full list.
 #
-# No fmt or clippy --fix targets: both would rewrite Galène's ported tests, which must stay as they are.
+# No clippy --fix target: it would change what Galène's ported tests do. rustfmt only lays code out,
+# so it runs on everything, the ported tests included.
 
 CARGO ?= cargo
 
@@ -25,6 +26,14 @@ help: ## Show this help.
 	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z0-9_-]+:.*?## / {printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 # ---------------------------------------------------------------- lint / test
+
+.PHONY: fmt
+fmt: ## Format every crate with rustfmt (rustfmt.toml).
+	$(CARGO) fmt --all
+
+.PHONY: fmt-check
+fmt-check: ## Fail if any file isn't rustfmt-formatted.
+	$(CARGO) fmt --all --check
 
 .PHONY: clippy
 clippy: ## Run clippy on every crate, denying warnings.
@@ -111,10 +120,10 @@ audit: ## Check dependencies for security advisories, as CI does (skip some with
 # ---------------------------------------------------------------- bundles
 
 .PHONY: check
-check: clippy check-unused-deps check-outdated sort-toml update-dry-run ## clippy, unused/outdated deps, sorted Cargo.toml files, pending updates.
+check: fmt-check clippy check-unused-deps check-outdated sort-toml update-dry-run ## rustfmt, clippy, unused/outdated deps, sorted Cargo.toml files, pending updates.
 
 .PHONY: ci
-ci: clippy check-unused-deps sort-toml audit test ## clippy, unused deps, sorted Cargo.toml files, security audit, tests.
+ci: fmt-check clippy check-unused-deps sort-toml audit test ## rustfmt, clippy, unused deps, sorted Cargo.toml files, security audit, tests.
 
 # ---------------------------------------------------------------- clean
 

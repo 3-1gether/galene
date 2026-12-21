@@ -23,57 +23,128 @@ fn is_empty_map(m: &Option<Map<String, Value>>) -> bool {
 pub struct Message {
     #[serde(rename = "type", default, deserialize_with = "nullable")]
     pub typ: String,
-    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub version: Vec<String>,
-    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub kind: String,
-    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub error: String,
-    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub id: String,
-    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub replace: String,
-    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub source: String,
-    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub dest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
-    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub password: String,
-    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub token: String,
-    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "is_false"
+    )]
     pub privileged: bool,
-    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub permissions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<Value>,
     #[serde(default, skip_serializing_if = "is_empty_map")]
     pub data: Option<Map<String, Value>>,
-    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub group: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<Value>,
-    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "is_false"
+    )]
     pub noecho: bool,
-    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub time: String,
-    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub sdp: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<RTCIceCandidateInit>,
-    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<Value>,
-    #[serde(rename = "rtcConfiguration", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "rtcConfiguration",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub rtc_configuration: Option<Value>,
 }
 
 impl Message {
     pub fn new(typ: &str) -> Self {
-        Message { typ: typ.to_owned(), ..Default::default() }
+        Message {
+            typ: typ.to_owned(),
+            ..Default::default()
+        }
     }
 
     pub fn to_json(&self) -> String {
@@ -108,12 +179,20 @@ mod tests {
         m.kind = "delete".into();
         m.id = "abc".into();
         m.username = Some(String::new());
-        assert_eq!(m.to_json(), r#"{"type":"user","kind":"delete","id":"abc","username":""}"#);
-        let parsed: Message =
-            serde_json::from_str(r#"{"type":"join","kind":"join","group":"g","username":"bob","value":null}"#).unwrap();
+        assert_eq!(
+            m.to_json(),
+            r#"{"type":"user","kind":"delete","id":"abc","username":""}"#
+        );
+        let parsed: Message = serde_json::from_str(
+            r#"{"type":"join","kind":"join","group":"g","username":"bob","value":null}"#,
+        )
+        .unwrap();
         assert_eq!(parsed.group, "g");
         assert!(parsed.value.is_none());
-        let parsed: Message = serde_json::from_str(r#"{"type":"join","password":null,"permissions":null,"noecho":null}"#).unwrap();
+        let parsed: Message = serde_json::from_str(
+            r#"{"type":"join","password":null,"permissions":null,"noecho":null}"#,
+        )
+        .unwrap();
         assert_eq!(parsed.password, "");
     }
 

@@ -14,16 +14,15 @@ fn test_make_password() {
             panic!("{pw:?} did match");
         }
     };
-    let pw = make_password("secret", "pbkdf2", 4096, 32, 8, 0)
-        .unwrap_or_else(|e| panic!("PBKDF2: {e}"));
+    let pw =
+        make_password("secret", "pbkdf2", 4096, 32, 8, 0).unwrap_or_else(|e| panic!("PBKDF2: {e}"));
     doit(&pw);
 
-    let pw = make_password("secret", "bcrypt", 0, 0, 0, 10)
-        .unwrap_or_else(|e| panic!("bcrypt: {e}"));
+    let pw =
+        make_password("secret", "bcrypt", 0, 0, 0, 10).unwrap_or_else(|e| panic!("bcrypt: {e}"));
     doit(&pw);
 
-    let pw = make_password("", "wildcard", 0, 0, 0, 0)
-        .unwrap_or_else(|e| panic!("Wildcard: {e}"));
+    let pw = make_password("", "wildcard", 0, 0, 0, 0).unwrap_or_else(|e| panic!("Wildcard: {e}"));
     let ok = pw.matches("notsecretatall").unwrap_or(false);
     if !ok {
         panic!("Wildcard didn't match");

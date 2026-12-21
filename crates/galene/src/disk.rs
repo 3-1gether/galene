@@ -37,7 +37,10 @@ pub fn start(g: &Arc<Group>) -> Result<Arc<dyn Client>, JoinError> {
 }
 
 fn hex_id() -> String {
-    rand::random::<[u8; 16]>().iter().map(|b| format!("{b:02x}")).collect()
+    rand::random::<[u8; 16]>()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 impl Client for DiskClient {
@@ -57,14 +60,30 @@ impl Client for DiskClient {
         None
     }
     fn init(&self, _: String, _: Vec<String>) {}
-    fn push_client(&self, _: &str, _: &str, _: &str, _: &str, _: &[String], _: &Map<String, Value>) {}
+    fn push_client(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &[String],
+        _: &Map<String, Value>,
+    ) {
+    }
     fn request_conns(&self, _: Arc<dyn Client>, _: &Arc<Group>, _: &str) {}
     fn joined(&self, _: &str, _: &str) {}
     fn is_recorder(&self) -> bool {
         true
     }
 
-    fn push_conn(&self, g: &Arc<Group>, id: &str, up: Option<Arc<UpConn>>, tracks: Vec<Arc<UpTrack>>, replace: &str) {
+    fn push_conn(
+        &self,
+        g: &Arc<Group>,
+        id: &str,
+        up: Option<Arc<UpConn>>,
+        tracks: Vec<Arc<UpTrack>>,
+        replace: &str,
+    ) {
         if !Arc::ptr_eq(g, &self.group) {
             return;
         }
@@ -83,7 +102,11 @@ impl Client for DiskClient {
         let specs = chosen
             .iter()
             .map(|t| TrackSpec {
-                kind: if t.kind == RtpCodecKind::Audio { Kind::Audio } else { Kind::Video },
+                kind: if t.kind == RtpCodecKind::Audio {
+                    Kind::Audio
+                } else {
+                    Kind::Video
+                },
                 mime_type: t.codec.mime_type.clone(),
                 clock_rate: t.codec.clock_rate,
                 channels: t.codec.channels,
@@ -120,7 +143,9 @@ impl Client for DiskClient {
 }
 
 async fn recv(rx: &mut Option<broadcast::Receiver<rtc::rtp::Packet>>) -> Option<rtc::rtp::Packet> {
-    let Some(r) = rx else { return std::future::pending().await };
+    let Some(r) = rx else {
+        return std::future::pending().await;
+    };
     loop {
         match r.recv().await {
             Ok(p) => return Some(p),
@@ -130,12 +155,23 @@ async fn recv(rx: &mut Option<broadcast::Receiver<rtc::rtp::Packet>>) -> Option<
     }
 }
 
-async fn record(mut rec: StreamRecorder, tracks: Vec<Arc<UpTrack>>, mut stopped: oneshot::Receiver<()>, g: Arc<Group>) {
-    let mut rx: Vec<Option<broadcast::Receiver<rtc::rtp::Packet>>> = tracks.iter().map(|t| Some(t.subscribe())).collect();
+async fn record(
+    mut rec: StreamRecorder,
+    tracks: Vec<Arc<UpTrack>>,
+    mut stopped: oneshot::Receiver<()>,
+    g: Arc<Group>,
+) {
+    let mut rx: Vec<Option<broadcast::Receiver<rtc::rtp::Packet>>> =
+        tracks.iter().map(|t| Some(t.subscribe())).collect();
     rx.resize_with(2, || None);
     let mut reports: Vec<Option<(u64, u32)>> = vec![None; tracks.len()];
-    tracks.iter().filter(|t| t.kind == RtpCodecKind::Video).for_each(|t| t.request_keyframe());
-    let [a, b] = &mut rx[..] else { unreachable!("two slots") };
+    tracks
+        .iter()
+        .filter(|t| t.kind == RtpCodecKind::Video)
+        .for_each(|t| t.request_keyframe());
+    let [a, b] = &mut rx[..] else {
+        unreachable!("two slots")
+    };
     loop {
         let (index, packet) = tokio::select! {
             _ = &mut stopped => break,
@@ -158,7 +194,10 @@ async fn record(mut rec: StreamRecorder, tracks: Vec<Arc<UpTrack>>, mut stopped:
             Err(e) => g.wall_ops(&format!("Write to disk: {e}")),
         }
     }
-    if let Err(e) = tokio::task::spawn_blocking(move || rec.close()).await.unwrap_or(Ok(())) {
+    if let Err(e) = tokio::task::spawn_blocking(move || rec.close())
+        .await
+        .unwrap_or(Ok(()))
+    {
         g.wall_ops(&format!("Write to disk: {e}"));
     }
 }

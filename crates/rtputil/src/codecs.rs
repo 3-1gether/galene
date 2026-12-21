@@ -137,7 +137,12 @@ struct Vp9<'a> {
 
 fn parse_vp9(p: &[u8]) -> Result<Vp9<'_>, Error> {
     let b0 = byte(p, 0)?;
-    let (i, pf, l, f) = (b0 & 0x80 != 0, b0 & 0x40 != 0, b0 & 0x20 != 0, b0 & 0x10 != 0);
+    let (i, pf, l, f) = (
+        b0 & 0x80 != 0,
+        b0 & 0x40 != 0,
+        b0 & 0x20 != 0,
+        b0 & 0x10 != 0,
+    );
     let mut d = Vp9 {
         p: pf,
         b: b0 & 0x08 != 0,
@@ -225,7 +230,11 @@ fn vp9_keyframe(payload: &[u8]) -> Option<bool> {
         return None;
     }
     let profile = (b >> 4) & 0x3;
-    Some(if profile != 3 { b & 0xC == 0 } else { b & 0x6 == 0 })
+    Some(if profile != 3 {
+        b & 0xC == 0
+    } else {
+        b & 0x6 == 0
+    })
 }
 
 /// Splits the next OBU off an AV1 aggregation payload.  Returns the OBU,
@@ -423,14 +432,27 @@ pub fn packet_flags(codec: &str, buf: &[u8]) -> Result<Flags, Error> {
     if is(codec, "video/vp8") || is(codec, "video/vp9") {
         payload_flags(codec, seqno, marker, rtp_payload(buf)?)
     } else {
-        Ok(Flags { seqno, marker, ..Flags::default() })
+        Ok(Flags {
+            seqno,
+            marker,
+            ..Flags::default()
+        })
     }
 }
 
 /// [`packet_flags`] for a packet whose header is already parsed: `payload` is the RTP
 /// payload without padding.
-pub fn payload_flags(codec: &str, seqno: u16, marker: bool, payload: &[u8]) -> Result<Flags, Error> {
-    let mut flags = Flags { seqno, marker, ..Flags::default() };
+pub fn payload_flags(
+    codec: &str,
+    seqno: u16,
+    marker: bool,
+    payload: &[u8],
+) -> Result<Flags, Error> {
+    let mut flags = Flags {
+        seqno,
+        marker,
+        ..Flags::default()
+    };
 
     if is(codec, "video/vp8") {
         let vp8 = parse_vp8(payload)?;
@@ -505,7 +527,8 @@ pub fn rewrite_packet(
     }
     if data[offset] & 0x80 != 0 {
         let lo = *data.get(offset + 1).ok_or(Truncated)?;
-        let pid = (u16::from(data[offset] & 0x7F) << 8 | u16::from(lo)).wrapping_add(delta) & 0x7FFF;
+        let pid =
+            (u16::from(data[offset] & 0x7F) << 8 | u16::from(lo)).wrapping_add(delta) & 0x7FFF;
         data[offset] = 0x80 | (pid >> 8) as u8;
         data[offset + 1] = pid as u8;
     } else {
@@ -552,13 +575,13 @@ mod tests {
     const VP9_KEYFRAME: &[u8] = &[
         0x80, 0xe2, 0x6c, 0xb9, 0xcd, 0xa2, 0x77, 0x5c, 0xea, 0xf0, 0x14, 0xe9, 0x8f, 0xbd, 0x90,
         0x18, 0x0, 0x10, 0x0, 0x10, 0x1, 0x4, 0x1, 0x82, 0x49, 0x83, 0x42, 0x0, 0x0, 0xf0, 0x0,
-        0xf4, 0x2, 0x38, 0x24, 0x1c, 0x18, 0x10, 0x0, 0x0, 0x20, 0x40, 0x0, 0x22, 0x9b, 0xff,
-        0xff, 0xd7, 0xe6, 0xc0, 0xa, 0xf2, 0x32, 0xd4, 0xdd, 0xa3, 0x69, 0xc6, 0xca, 0xd1, 0x50,
-        0xeb, 0x1c, 0x1, 0x50, 0x91, 0xf6, 0x64, 0xc7, 0x35, 0xe9, 0x0, 0xfe, 0x76, 0xb2, 0xb,
-        0x4d, 0xd7, 0x35, 0x23, 0xf3, 0x9f, 0x7f, 0x86, 0x37, 0xb9, 0x65, 0x3a, 0xf9, 0x66, 0xa0,
-        0x6a, 0xb2, 0x9b, 0xb3, 0x36, 0x5b, 0x47, 0xf2, 0x26, 0x5c, 0xe2, 0x23, 0x4f, 0xff, 0xff,
-        0xff, 0xfe, 0xc3, 0x49, 0x6b, 0x14, 0x58, 0x4d, 0xdc, 0xd8, 0xf5, 0x76, 0x81, 0x2e, 0xb3,
-        0x7f, 0xff, 0xfe, 0x18, 0xc8, 0xf8, 0x1b, 0xf6, 0xee, 0xc3, 0xc, 0x6f, 0x23, 0x34, 0x80,
+        0xf4, 0x2, 0x38, 0x24, 0x1c, 0x18, 0x10, 0x0, 0x0, 0x20, 0x40, 0x0, 0x22, 0x9b, 0xff, 0xff,
+        0xd7, 0xe6, 0xc0, 0xa, 0xf2, 0x32, 0xd4, 0xdd, 0xa3, 0x69, 0xc6, 0xca, 0xd1, 0x50, 0xeb,
+        0x1c, 0x1, 0x50, 0x91, 0xf6, 0x64, 0xc7, 0x35, 0xe9, 0x0, 0xfe, 0x76, 0xb2, 0xb, 0x4d,
+        0xd7, 0x35, 0x23, 0xf3, 0x9f, 0x7f, 0x86, 0x37, 0xb9, 0x65, 0x3a, 0xf9, 0x66, 0xa0, 0x6a,
+        0xb2, 0x9b, 0xb3, 0x36, 0x5b, 0x47, 0xf2, 0x26, 0x5c, 0xe2, 0x23, 0x4f, 0xff, 0xff, 0xff,
+        0xfe, 0xc3, 0x49, 0x6b, 0x14, 0x58, 0x4d, 0xdc, 0xd8, 0xf5, 0x76, 0x81, 0x2e, 0xb3, 0x7f,
+        0xff, 0xfe, 0x18, 0xc8, 0xf8, 0x1b, 0xf6, 0xee, 0xc3, 0xc, 0x6f, 0x23, 0x34, 0x80,
     ];
 
     #[test]
@@ -629,7 +652,12 @@ mod tests {
     fn empty_packet_flags_vp8() {
         let f = packet_flags("video/vp8", EMPTY_VP8).unwrap();
         assert!(
-            f.seqno == 42 && !f.start && f.sid == 0 && f.tid == 0 && !f.tid_up_sync && !f.discardable,
+            f.seqno == 42
+                && !f.start
+                && f.sid == 0
+                && f.tid == 0
+                && !f.tid_up_sync
+                && !f.discardable,
             "{f:?}"
         );
     }
@@ -640,7 +668,10 @@ mod tests {
             let mut buf = VP8.to_vec();
             rewrite_packet("video/vp8", &mut buf, true, i, i).unwrap();
             let f = packet_flags("video/vp8", &buf).unwrap();
-            assert!(f.seqno == i && f.pid == (57 + i) & 0x7FFF && f.marker, "{i}: {f:?}");
+            assert!(
+                f.seqno == i && f.pid == (57 + i) & 0x7FFF && f.marker,
+                "{i}: {f:?}"
+            );
         }
     }
 
@@ -693,16 +724,28 @@ mod tests {
         // W=1, N=1: a sequence header only, so the frame header is elsewhere
         assert_eq!(keyframe("video/av1", &[0x18, 0x08, 0x00]), None);
         // W=2, N=1: sequence header (length 1), then a key OBU_FRAME
-        assert_eq!(keyframe("video/AV1", &[0x28, 0x01, 0x08, 0x30, 0x00]), Some(true));
+        assert_eq!(
+            keyframe("video/AV1", &[0x28, 0x01, 0x08, 0x30, 0x00]),
+            Some(true)
+        );
         // ... and an inter OBU_FRAME
-        assert_eq!(keyframe("video/av1", &[0x28, 0x01, 0x08, 0x30, 0x20]), Some(false));
+        assert_eq!(
+            keyframe("video/av1", &[0x28, 0x01, 0x08, 0x30, 0x20]),
+            Some(false)
+        );
         // N=0
         assert_eq!(keyframe("video/av1", &[0x20, 0x01, 0x08]), Some(false));
     }
 
     #[test]
     fn malformed_never_panics() {
-        let codecs = ["video/vp8", "video/vp9", "video/av1", "video/h264", "audio/opus"];
+        let codecs = [
+            "video/vp8",
+            "video/vp9",
+            "video/av1",
+            "video/h264",
+            "audio/opus",
+        ];
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
         for len in 0..64 {
             for _ in 0..200 {

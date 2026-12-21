@@ -7,8 +7,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -784,10 +784,7 @@ fn config_file() {
     let o = run_in(&dir, &["delete-group", "-group", "g"], "");
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     // the token takes precedence over the username
-    assert_eq!(
-        log.lock()[0].header("authorization"),
-        Some("Bearer tok")
-    );
+    assert_eq!(log.lock()[0].header("authorization"), Some("Bearer tok"));
 
     std::fs::write(dir.join("other.json"), r#"{"server": "x", "bogus": 1}"#).unwrap();
     let o = run_in(&dir, &["-config", "other.json", "list-groups"], "");

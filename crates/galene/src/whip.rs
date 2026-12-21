@@ -13,8 +13,8 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use parking_lot::Mutex;
-use serde_json::{Map, Value};
 use rtc::sdp::SessionDescription;
+use serde_json::{Map, Value};
 
 use galene_ice::{Holder, IceServer};
 
@@ -37,7 +37,11 @@ pub(crate) fn new_id() -> String {
 pub(crate) fn crypt(id: &str, encrypt: bool) -> Option<String> {
     let block: [u8; 16] = B64.decode(id).ok()?.try_into().ok()?;
     let mut b = Block::<Aes128>::from(block);
-    if encrypt { CIPHER.encrypt_block(&mut b) } else { CIPHER.decrypt_block(&mut b) }
+    if encrypt {
+        CIPHER.encrypt_block(&mut b)
+    } else {
+        CIPHER.decrypt_block(&mut b)
+    }
     Some(B64.encode(b))
 }
 
@@ -79,8 +83,25 @@ impl Client for WhipClient {
         s.username = username;
         s.permissions = permissions;
     }
-    fn push_client(&self, _: &str, _: &str, _: &str, _: &str, _: &[String], _: &Map<String, Value>) {}
-    fn push_conn(&self, _: &Arc<Group>, _: &str, _: Option<Arc<UpConn>>, _: Vec<Arc<UpTrack>>, _: &str) {}
+    fn push_client(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &[String],
+        _: &Map<String, Value>,
+    ) {
+    }
+    fn push_conn(
+        &self,
+        _: &Arc<Group>,
+        _: &str,
+        _: Option<Arc<UpConn>>,
+        _: Vec<Arc<UpTrack>>,
+        _: &str,
+    ) {
+    }
     fn request_conns(&self, target: Arc<dyn Client>, g: &Arc<Group>, _id: &str) {
         let s = self.state.lock();
         if s.group.as_ref().is_some_and(|mine| Arc::ptr_eq(mine, g))
@@ -110,11 +131,13 @@ impl Client for WhipClient {
 }
 
 fn cors(headers: &HeaderMap, res: &mut Response) {
-    res.headers_mut().append(header::VARY, HeaderValue::from_static("Origin"));
+    res.headers_mut()
+        .append(header::VARY, HeaderValue::from_static("Origin"));
     if let Some(Some(origin)) = origin_allowed(headers, false)
         && let Ok(v) = HeaderValue::from_str(&origin)
     {
-        res.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+        res.headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
     }
 }
 
@@ -122,7 +145,9 @@ fn cors(headers: &HeaderMap, res: &mut Response) {
 /// STUN nor TURN (formatICEServer in Go).
 pub fn format_ice_server(server: &IceServer, u: &str) -> String {
     let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let Some((scheme, _)) = u.split_once(':') else { return String::new() };
+    let Some((scheme, _)) = u.split_once(':') else {
+        return String::new();
+    };
     if scheme.eq_ignore_ascii_case("stun") {
         format!("<{u}>; rel=\"ice-server\"")
     } else if scheme.eq_ignore_ascii_case("turn") || scheme.eq_ignore_ascii_case("turns") {
@@ -157,8 +182,14 @@ fn status(code: StatusCode, msg: &'static str) -> Response {
 }
 
 pub async fn handle(dir: &str, rest: &str, req: Request) -> Response {
-    let Some(name) = parse_group_name("/group/", dir) else { return status(StatusCode::NOT_FOUND, "not found") };
-    if rest.is_empty() { endpoint(name, req).await } else { resource(name, &rest[1..], req).await }
+    let Some(name) = parse_group_name("/group/", dir) else {
+        return status(StatusCode::NOT_FOUND, "not found");
+    };
+    if rest.is_empty() {
+        endpoint(name, req).await
+    } else {
+        resource(name, &rest[1..], req).await
+    }
 }
 
 async fn endpoint(name: String, req: Request) -> Response {
@@ -182,7 +213,10 @@ async fn endpoint_inner(name: &str, req: Request) -> Response {
         let res = (
             [
                 (header::ACCESS_CONTROL_ALLOW_METHODS, "OPTIONS, POST"),
-                (header::ACCESS_CONTROL_ALLOW_HEADERS, "Authorization, Content-Type"),
+                (
+                    header::ACCESS_CONTROL_ALLOW_HEADERS,
+                    "Authorization, Content-Type",
+                ),
                 (header::ACCESS_CONTROL_EXPOSE_HEADERS, "Link"),
             ],
             "",
@@ -193,22 +227,43 @@ async fn endpoint_inner(name: &str, req: Request) -> Response {
         return res;
     }
     if req.method() != Method::POST {
-        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "OPTIONS, POST")], "method not allowed").into_response();
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "OPTIONS, POST")],
+            "method not allowed",
+        )
+            .into_response();
     }
-    let ctype = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let ctype = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
     if !ctype.eq_ignore_ascii_case("application/sdp") {
-        return (StatusCode::UNSUPPORTED_MEDIA_TYPE, [(header::ACCEPT, "application/sdp")], "bad content type").into_response();
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            [(header::ACCEPT, "application/sdp")],
+            "bad content type",
+        )
+            .into_response();
     }
     let (token, sender) = (bearer(req.headers()), sender(&req));
-    let addr = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+    let addr = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
     let path = req.uri().path().trim_end_matches('/').to_owned();
     let Ok(body) = axum::body::to_bytes(req.into_body(), SDP_LIMIT).await else {
         return status(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large");
     };
-    let Ok(offer) = String::from_utf8(body.to_vec()) else { return status(StatusCode::BAD_REQUEST, "bad request") };
+    let Ok(offer) = String::from_utf8(body.to_vec()) else {
+        return status(StatusCode::BAD_REQUEST, "bad request");
+    };
 
     let id = new_id();
-    let Some(obfuscated) = crypt(&id, true) else { return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error") };
+    let Some(obfuscated) = crypt(&id, true) else {
+        return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
+    };
     let client = Arc::new_cyclic(|me| WhipClient {
         id: id.clone(),
         token: token.clone(),
@@ -216,7 +271,12 @@ async fn endpoint_inner(name: &str, req: Request) -> Response {
         me: me.clone(),
         state: Mutex::new(State::default()),
     });
-    let creds = Creds { username: Some("whip".into()), token, sender, ..Default::default() };
+    let creds = Creds {
+        username: Some("whip".into()),
+        token,
+        sender,
+        ..Default::default()
+    };
     let joined = {
         let (name, client) = (name.to_owned(), client.clone());
         tokio::task::spawn_blocking(move || group::add_client(&name, client, Some(creds))).await
@@ -274,7 +334,10 @@ async fn endpoint_inner(name: &str, req: Request) -> Response {
         StatusCode::CREATED,
         [
             (header::LOCATION, format!("{path}/{obfuscated}")),
-            (header::ACCESS_CONTROL_EXPOSE_HEADERS, "Location, Content-Type, Link, ETag".into()),
+            (
+                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                "Location, Content-Type, Link, ETag".into(),
+            ),
             (header::CONTENT_TYPE, "application/sdp".into()),
             (header::ETAG, etag),
         ],
@@ -292,7 +355,9 @@ async fn resource(name: String, obfuscated: &str, req: Request) -> Response {
         let arc: Arc<dyn std::any::Any + Send + Sync> = c;
         arc.downcast::<WhipClient>().ok()
     });
-    let Some(c) = found else { return status(StatusCode::NOT_FOUND, "not found") };
+    let Some(c) = found else {
+        return status(StatusCode::NOT_FOUND, "not found");
+    };
     if !c.token.is_empty() && !galene_config::constant_time_compare(&bearer(&headers), &c.token) {
         return status(StatusCode::FORBIDDEN, "Forbidden");
     }
@@ -306,8 +371,14 @@ async fn resource_inner(c: &Arc<WhipClient>, req: Request) -> Response {
     if method == Method::OPTIONS {
         return (
             [
-                (header::ACCESS_CONTROL_ALLOW_METHODS, "OPTIONS, DELETE, PATCH"),
-                (header::ACCESS_CONTROL_ALLOW_HEADERS, "Authorization, Content-Type, If-Match, If-None-Match"),
+                (
+                    header::ACCESS_CONTROL_ALLOW_METHODS,
+                    "OPTIONS, DELETE, PATCH",
+                ),
+                (
+                    header::ACCESS_CONTROL_ALLOW_HEADERS,
+                    "Authorization, Content-Type, If-Match, If-None-Match",
+                ),
             ],
             "",
         )
@@ -315,7 +386,12 @@ async fn resource_inner(c: &Arc<WhipClient>, req: Request) -> Response {
     }
     let etag = c.state.lock().etag.clone();
     if method != Method::DELETE && method != Method::PATCH {
-        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "OPTIONS, DELETE, PATCH")], "method not allowed").into_response();
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "OPTIONS, DELETE, PATCH")],
+            "method not allowed",
+        )
+            .into_response();
     }
     if let Some(code) = precondition::check(&method, req.headers(), &etag) {
         return code.into_response();
@@ -324,9 +400,17 @@ async fn resource_inner(c: &Arc<WhipClient>, req: Request) -> Response {
         c.close();
         return StatusCode::OK.into_response();
     }
-    let ctype = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let ctype = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
     if !ctype.eq_ignore_ascii_case("application/trickle-ice-sdpfrag") {
-        return (StatusCode::UNSUPPORTED_MEDIA_TYPE, [(header::ACCEPT, "application/trickle-ice-sdpfrag")], "bad content type")
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            [(header::ACCEPT, "application/trickle-ice-sdpfrag")],
+            "bad content type",
+        )
             .into_response();
     }
     let Ok(body) = axum::body::to_bytes(req.into_body(), SDP_LIMIT).await else {
@@ -337,24 +421,39 @@ async fn resource_inner(c: &Arc<WhipClient>, req: Request) -> Response {
         log::info!("WHIP trickle ICE: {e}");
         return status(StatusCode::BAD_REQUEST, "bad request");
     }
-    let Some(up) = c.state.lock().conn.clone() else { return status(StatusCode::NOT_FOUND, "not found") };
+    let Some(up) = c.state.lock().conn.clone() else {
+        return status(StatusCode::NOT_FOUND, "not found");
+    };
     let remote = up.remote_sdp().await.and_then(|s| parse_sdp(&s));
-    let Some(remote) = remote else { return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error") };
+    let Some(remote) = remote else {
+        return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
+    };
     if frag.ufrag_pwd() != sdpfrag::sdp_ufrag_pwd(&remote) {
         // ICE restart: the client changed its credentials.
         let (offer, _) = sdpfrag::patch_sdp(remote, &frag);
         let answer = match up.renegotiate(offer.marshal()).await {
-            Ok(_) => up.gathered_description(Duration::from_secs(10)).await.and_then(|s| parse_sdp(&s)),
+            Ok(_) => up
+                .gathered_description(Duration::from_secs(10))
+                .await
+                .and_then(|s| parse_sdp(&s)),
             Err(e) => {
                 log::info!("WHIP restart: {e}");
                 None
             }
         };
-        let Some(answer) = answer else { return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error") };
+        let Some(answer) = answer else {
+            return status(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
+        };
         let etag = format!("\"{}\"", new_id());
         c.state.lock().etag = etag.clone();
         return (
-            [(header::CONTENT_TYPE, "application/trickle-ice-sdpfrag".to_owned()), (header::ETAG, etag)],
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "application/trickle-ice-sdpfrag".to_owned(),
+                ),
+                (header::ETAG, etag),
+            ],
             sdpfrag::from_sdp(&answer).marshal(),
         )
             .into_response();
@@ -398,11 +497,20 @@ mod tests {
         let old = parse_sdp("v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=ice-ufrag:old\r\na=ice-pwd:oldpw\r\na=candidate:x\r\n").unwrap();
         let (patched, restart) = sdpfrag::patch_sdp(old, &f);
         assert!(restart);
-        assert_eq!(patched.marshal(), "v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=ice-ufrag:abc\r\na=ice-pwd:secret\r\n");
-        assert_eq!(bearer(&{
-            let mut h = HeaderMap::new();
-            h.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic x, Bearer tok"));
-            h
-        }), "tok");
+        assert_eq!(
+            patched.marshal(),
+            "v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=ice-ufrag:abc\r\na=ice-pwd:secret\r\n"
+        );
+        assert_eq!(
+            bearer(&{
+                let mut h = HeaderMap::new();
+                h.insert(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_static("Basic x, Bearer tok"),
+                );
+                h
+            }),
+            "tok"
+        );
     }
 }

@@ -28,7 +28,14 @@ fn test_down_track_atomics() {
     let (br, sbr, tbr) = down.get_max_bitrate();
     let info2 = down.get_layer_info();
     assert!(
-        ntp == 1 && rtp == 2 && rtt == 3 && sr == 4 && srntp == 5 && br == 6 && sbr == 8 && tbr == 11,
+        ntp == 1
+            && rtp == 2
+            && rtt == 3
+            && sr == 4
+            && srntp == 5
+            && br == 6
+            && sbr == 8
+            && tbr == 11,
         "Expected 1 2 3 4 5 6 8 11, got {ntp} {rtp} {rtt} {sr} {srntp} {br} {sbr} {tbr}"
     );
     assert_eq!(info2, info, "Expected {info:?}, got {info2:?}");

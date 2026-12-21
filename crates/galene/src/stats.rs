@@ -10,7 +10,11 @@ use crate::media::{DownConn, UpConn};
 
 /// Jitter in milliseconds from RTP timestamp units.
 fn jitter_ms(jitter: u32, clock_rate: u32) -> f64 {
-    if clock_rate == 0 { 0.0 } else { f64::from(jitter) * 1000.0 / f64::from(clock_rate) }
+    if clock_rate == 0 {
+        0.0
+    } else {
+        f64::from(jitter) * 1000.0 / f64::from(clock_rate)
+    }
 }
 
 /// The round-trip time in ms of a connection's selected ICE candidate pair (its STUN consent
@@ -18,7 +22,9 @@ fn jitter_ms(jitter: u32, clock_rate: u32) -> f64 {
 async fn rtt(pc: &dyn PeerConnection) -> Option<f64> {
     let report = pc.get_stats(Instant::now(), StatsSelector::None).await;
     match report.get(&report.transport()?.selected_candidate_pair_id)? {
-        RTCStatsReportEntry::IceCandidatePair(p) if p.current_round_trip_time > 0.0 => Some(p.current_round_trip_time * 1000.0),
+        RTCStatsReportEntry::IceCandidatePair(p) if p.current_round_trip_time > 0.0 => {
+            Some(p.current_round_trip_time * 1000.0)
+        }
         _ => None,
     }
 }

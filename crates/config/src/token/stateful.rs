@@ -567,7 +567,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = TokenStore::new(Some(d.path().join("test.jsonl")));
         let now = OffsetDateTime::now_utc();
-        let (a, b) = (tok("tok1", "one", Some("user"), Some(now)), tok("tok2", "two/sub", None, Some(now)));
+        let (a, b) = (
+            tok("tok1", "one", Some("user"), Some(now)),
+            tok("tok2", "two/sub", None, Some(now)),
+        );
         s.update(a.clone(), "").unwrap();
         s.update(b.clone(), "").unwrap();
         assert_eq!(s.all().unwrap().0, vec![a.clone(), b]);

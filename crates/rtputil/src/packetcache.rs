@@ -90,7 +90,11 @@ impl Bitmap {
     /// Sets a bit in the bitmap, shifting if necessary.
     fn set(&mut self, seqno: u16) {
         if !self.valid || seqno_invalid(seqno, self.first) {
-            *self = Bitmap { valid: true, first: seqno, bitmap: 1 };
+            *self = Bitmap {
+                valid: true,
+                first: seqno,
+                bitmap: 1,
+            };
             return;
         }
 
@@ -432,7 +436,11 @@ mod tests {
             if i < 16 {
                 assert_eq!(l, 0, "creation ex nihilo: {i}");
             } else {
-                assert!(l == 1 && buf[0] == i as u8, "expected [{i}], got {:?}", &buf[..l.into()]);
+                assert!(
+                    l == 1 && buf[0] == i as u8,
+                    "expected [{i}], got {:?}",
+                    &buf[..l.into()]
+                );
             }
         }
     }
@@ -461,7 +469,9 @@ mod tests {
             cache.store(i, false, &[i as u8]);
         }
         cache.resize(12);
-        let expected: Vec<u16> = (0..12).map(|i| if i >= 8 { i + 4 } else { i + 16 }).collect();
+        let expected: Vec<u16> = (0..12)
+            .map(|i| if i >= 8 { i + 4 } else { i + 16 })
+            .collect();
         assert_eq!(seqnos(&cache), expected);
     }
 
@@ -515,7 +525,10 @@ mod tests {
         let mut pos = 42u16;
         while lock(&cache.inner).bitmap.bitmap != 0 {
             let (first, mut bitmap) = cache.bitmap_get(42 + 65).expect("didn't find any 0 bits");
-            assert!(first >= pos && first < pos + 64, "first is {first}, pos is {pos}");
+            assert!(
+                first >= pos && first < pos + 64,
+                "first is {first}, pos is {pos}"
+            );
             value >>= first - pos;
             pos = first;
             assert_eq!(value & 1, 0, "value is odd");
@@ -539,7 +552,12 @@ mod tests {
         for s in packet_list(first, bitmap) {
             if !(42..42 + 64).contains(&s) {
                 let bit = 1u64.checked_shl(s.wrapping_sub(42).into()).unwrap_or(0);
-                assert_eq!(VALUE & bit, 0, "bit {} unexpectedly set", s.wrapping_sub(42));
+                assert_eq!(
+                    VALUE & bit,
+                    0,
+                    "bit {} unexpectedly set",
+                    s.wrapping_sub(42)
+                );
             }
         }
     }
@@ -634,5 +652,8 @@ mod tests {
 
 #[cfg(test)]
 #[path = "../../../tests/galene/packetcache/packetcache_test.rs"]
-#[allow(clippy::manual_range_contains, reason = "the port keeps Go's comparisons")]
+#[allow(
+    clippy::manual_range_contains,
+    reason = "the port keeps Go's comparisons"
+)]
 mod galene_packetcache_test;

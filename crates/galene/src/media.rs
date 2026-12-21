@@ -7,8 +7,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use futures_util::FutureExt;
+use galene_rtputil::codecs::Flags;
+use parking_lot::Mutex;
 use rtc::interceptor::{
-    Attribute, Interceptor, NackGeneratorBuilder, NackResponderBuilder, Packet, Slot, StreamInfo, TaggedPacket,
+    Attribute, Interceptor, NackGeneratorBuilder, NackResponderBuilder, Packet, Slot, StreamInfo,
+    TaggedPacket,
 };
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::interceptor_registry::{
@@ -26,9 +30,6 @@ use rtc::rtp_transceiver::rtp_sender::{
 };
 use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 use rtc::sansio::Protocol;
-use futures_util::FutureExt;
-use galene_rtputil::codecs::Flags;
-use parking_lot::Mutex;
 use rtc::{rtcp, rtp};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -38,8 +39,8 @@ use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
-    RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceConnectionState, RTCIceServer,
-    RTCIceGatheringState, RTCPeerConnectionIceEvent, RTCSessionDescription, Registry,
+    RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceConnectionState, RTCIceGatheringState,
+    RTCIceServer, RTCPeerConnectionIceEvent, RTCSessionDescription, Registry,
 };
 use webrtc::rtp_transceiver::RtpSender;
 
@@ -75,15 +76,22 @@ pub struct PcConfig {
 
 /// What a connection tells its owner (the client session).
 pub enum PcEvent {
-    Ice { id: String, candidate: RTCIceCandidateInit },
-    Failed { id: String },
+    Ice {
+        id: String,
+        candidate: RTCIceCandidateInit,
+    },
+    Failed {
+        id: String,
+    },
 }
 pub type EventSink = Arc<dyn Fn(PcEvent) + Send + Sync>;
 
 // ---------- codecs (group/group.go) ----------
 
 pub(crate) fn fmtp_value<'a>(fmtp: &'a str, key: &str) -> &'a str {
-    fmtp.split(';').find_map(|f| f.trim().strip_prefix(key)?.strip_prefix('=')).unwrap_or("")
+    fmtp.split(';')
+        .find_map(|f| f.trim().strip_prefix(key)?.strip_prefix('='))
+        .unwrap_or("")
 }
 
 /// Galène's fixed payload types, so that every leg uses the same numbers.
@@ -118,10 +126,18 @@ fn feedback(video: bool) -> Vec<RTCPFeedback> {
     if !video {
         return vec![];
     }
-    [("goog-remb", ""), ("nack", ""), ("nack", "pli"), ("ccm", "fir")]
-        .into_iter()
-        .map(|(typ, parameter)| RTCPFeedback { typ: typ.into(), parameter: parameter.into() })
-        .collect()
+    [
+        ("goog-remb", ""),
+        ("nack", ""),
+        ("nack", "pli"),
+        ("ccm", "fir"),
+    ]
+    .into_iter()
+    .map(|(typ, parameter)| RTCPFeedback {
+        typ: typ.into(),
+        parameter: parameter.into(),
+    })
+    .collect()
 }
 
 pub(crate) fn codecs_from_name(name: &str) -> Vec<RTCRtpCodec> {
@@ -134,7 +150,10 @@ pub(crate) fn codecs_from_name(name: &str) -> Vec<RTCRtpCodec> {
     };
     match name {
         "vp8" => vec![c("video/VP8", 90000, 0, "")],
-        "vp9" => vec![c("video/VP9", 90000, 0, "profile-id=0"), c("video/VP9", 90000, 0, "profile-id=2")],
+        "vp9" => vec![
+            c("video/VP9", 90000, 0, "profile-id=0"),
+            c("video/VP9", 90000, 0, "profile-id=2"),
+        ],
         "av1" => vec![c("video/AV1", 90000, 0, "")],
         "h264" => vec![c(
             "video/H264",
@@ -142,7 +161,12 @@ pub(crate) fn codecs_from_name(name: &str) -> Vec<RTCRtpCodec> {
             0,
             "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
         )],
-        "opus" => vec![c("audio/opus", 48000, 2, "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1")],
+        "opus" => vec![c(
+            "audio/opus",
+            48000,
+            2,
+            "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1",
+        )],
         // Audio redundancy (RFC 2198): each packet also carries the previous Opus frame (111), so
         // speech survives heavy loss. Not a Galène codec name; listed before "opus" to be preferred.
         "red" => vec![c("audio/red", 48000, 2, "111/111")],
@@ -155,13 +179,30 @@ pub(crate) fn codecs_from_name(name: &str) -> Vec<RTCRtpCodec> {
 
 pub(crate) fn media_engine(names: &[String]) -> Result<MediaEngine> {
     let default = ["vp8".to_string(), "opus".to_string()];
-    let names = if names.is_empty() { &default[..] } else { names };
+    let names = if names.is_empty() {
+        &default[..]
+    } else {
+        names
+    };
     let mut m = MediaEngine::default();
     for name in names {
         for codec in codecs_from_name(name) {
-            let Some(payload_type) = codec_payload_type(&codec.mime_type, &codec.sdp_fmtp_line) else { continue };
-            let kind = if codec.mime_type.starts_with("audio/") { RtpCodecKind::Audio } else { RtpCodecKind::Video };
-            m.register_codec(RTCRtpCodecParameters { rtp_codec: codec, payload_type }, kind)?;
+            let Some(payload_type) = codec_payload_type(&codec.mime_type, &codec.sdp_fmtp_line)
+            else {
+                continue;
+            };
+            let kind = if codec.mime_type.starts_with("audio/") {
+                RtpCodecKind::Audio
+            } else {
+                RtpCodecKind::Video
+            };
+            m.register_codec(
+                RTCRtpCodecParameters {
+                    rtp_codec: codec,
+                    payload_type,
+                },
+                kind,
+            )?;
         }
     }
     configure_simulcast_extension_headers(&mut m)?;
@@ -195,8 +236,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for RtcpToApp {
 
     fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<()> {
         if let Packet::Rtcp(packets) = &msg.message.packet {
-            let keep: Vec<Box<dyn rtcp::Packet>> =
-                packets.iter().filter(|p| wanted_rtcp(p.as_ref())).cloned().collect();
+            let keep: Vec<Box<dyn rtcp::Packet>> = packets
+                .iter()
+                .filter(|p| wanted_rtcp(p.as_ref()))
+                .cloned()
+                .collect();
             if keep.is_empty() {
                 return Ok(());
             }
@@ -284,10 +328,19 @@ impl Interceptor for ReportTap {
 /// above the 128 packets Galène's cache usually holds.
 fn configure_nack(registry: Registry, media: &mut MediaEngine) -> Registry {
     for parameter in ["", "pli"] {
-        media.register_feedback(RTCPFeedback { typ: "nack".into(), parameter: parameter.into() }, RtpCodecKind::Video);
+        media.register_feedback(
+            RTCPFeedback {
+                typ: "nack".into(),
+                parameter: parameter.into(),
+            },
+            RtpCodecKind::Video,
+        );
     }
     registry
-        .with(Slot::NackResponder, NackResponderBuilder::new().with_size(256).build())
+        .with(
+            Slot::NackResponder,
+            NackResponderBuilder::new().with_size(256).build(),
+        )
         .with(Slot::NackGenerator, NackGeneratorBuilder::new().build())
 }
 
@@ -307,17 +360,28 @@ impl PeerConnectionEventHandler for Handler {
         if let Ok(candidate) = event.candidate.to_json() {
             if let (Some(mux), Some(port)) = (crate::udpmux::get(), self.mux_port) {
                 for c in mux.rewrite_candidate(&candidate.candidate, port) {
-                    let candidate = RTCIceCandidateInit { candidate: c, ..candidate.clone() };
-                    (self.sink)(PcEvent::Ice { id: self.id.clone(), candidate });
+                    let candidate = RTCIceCandidateInit {
+                        candidate: c,
+                        ..candidate.clone()
+                    };
+                    (self.sink)(PcEvent::Ice {
+                        id: self.id.clone(),
+                        candidate,
+                    });
                 }
                 return;
             }
-            (self.sink)(PcEvent::Ice { id: self.id.clone(), candidate });
+            (self.sink)(PcEvent::Ice {
+                id: self.id.clone(),
+                candidate,
+            });
         }
     }
     async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
         if state == RTCIceConnectionState::Failed {
-            (self.sink)(PcEvent::Failed { id: self.id.clone() });
+            (self.sink)(PcEvent::Failed {
+                id: self.id.clone(),
+            });
         }
     }
     async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
@@ -336,7 +400,9 @@ impl PeerConnectionEventHandler for Handler {
 fn udp_addrs(range: Option<(u16, u16)>, mux: bool) -> (Vec<String>, u16) {
     if mux {
         // Loopback only: the mux is this connection's sole way in and out.
-        let port = std::net::UdpSocket::bind(("127.0.0.1", 0)).and_then(|s| s.local_addr()).map_or(0, |a| a.port());
+        let port = std::net::UdpSocket::bind(("127.0.0.1", 0))
+            .and_then(|s| s.local_addr())
+            .map_or(0, |a| a.port());
         return (vec![format!("127.0.0.1:{port}")], port);
     }
     let port = match range {
@@ -351,7 +417,10 @@ fn udp_addrs(range: Option<(u16, u16)>, mux: bool) -> (Vec<String>, u16) {
                 .unwrap_or(0)
         }
     };
-    (vec![format!("0.0.0.0:{port}"), format!("[::]:{port}")], port)
+    (
+        vec![format!("0.0.0.0:{port}"), format!("[::]:{port}")],
+        port,
+    )
 }
 
 /// Our side of an offer/answer as handed out: behind the mux, its ufrag is registered and
@@ -408,7 +477,10 @@ fn check_offer(have: usize, mids: &[String], offer: &str) -> Result<()> {
             *last = Some(mid);
         }
     }
-    let new = sections.iter().filter(|m| !m.is_some_and(|m| mids.iter().any(|h| h == m))).count();
+    let new = sections
+        .iter()
+        .filter(|m| !m.is_some_and(|m| mids.iter().any(|h| h == m)))
+        .count();
     if have + new > MAX_SECTIONS {
         return Err(Error::Other("too many media sections".into()));
     }
@@ -418,7 +490,12 @@ fn check_offer(have: usize, mids: &[String], offer: &str) -> Result<()> {
 /// Refuses a candidate longer than a browser's, or one more than a connection waiting for its
 /// answer keeps (it has `pending`).
 fn check_candidate(c: &RTCIceCandidateInit, pending: usize) -> Result<()> {
-    let len = c.candidate.len() + [&c.sdp_mid, &c.username_fragment, &c.url].into_iter().flatten().map(String::len).sum::<usize>();
+    let len = c.candidate.len()
+        + [&c.sdp_mid, &c.username_fragment, &c.url]
+            .into_iter()
+            .flatten()
+            .map(String::len)
+            .sum::<usize>();
     if len > MAX_CANDIDATE_LEN || pending >= MAX_PENDING_CANDIDATES {
         return Err(Error::Other("ICE candidate refused".into()));
     }
@@ -428,18 +505,33 @@ fn check_candidate(c: &RTCIceCandidateInit, pending: usize) -> Result<()> {
 /// `up`: a publisher's connection (with where to note its receiver reports), which also reports
 /// packet arrivals (transport-cc) so the publisher's delay-based congestion control lowers its
 /// bitrate before queues build up.
-async fn new_pc(cfg: &PcConfig, mut handler: Handler, up: Option<Reports>) -> Result<(Arc<dyn PeerConnection>, Option<u16>)> {
+async fn new_pc(
+    cfg: &PcConfig,
+    mut handler: Handler,
+    up: Option<Reports>,
+) -> Result<(Arc<dyn PeerConnection>, Option<u16>)> {
     // Relay-only connections must reach the TURN server themselves, so they skip the mux.
     let mux = crate::udpmux::get().is_some() && !cfg.relay_only;
     let (addrs, port) = udp_addrs(cfg.udp_range, mux);
     let mux_port = (mux && port != 0).then_some(port);
     handler.mux_port = mux_port;
     let mut media = media_engine(&cfg.codecs)?;
-    let mut registry = configure_rtcp_reports(configure_nack(Registry::new(), &mut media))
-        .with(Slot::from(14_000), RtcpToApp { read: VecDeque::new(), write: VecDeque::new() });
+    let mut registry = configure_rtcp_reports(configure_nack(Registry::new(), &mut media)).with(
+        Slot::from(14_000),
+        RtcpToApp {
+            read: VecDeque::new(),
+            write: VecDeque::new(),
+        },
+    );
     if let Some(reports) = up {
-        registry = configure_twcc_receiver_only(registry, &mut media)?
-            .with(Slot::from(9_500), ReportTap { reports, read: VecDeque::new(), write: VecDeque::new() });
+        registry = configure_twcc_receiver_only(registry, &mut media)?.with(
+            Slot::from(9_500),
+            ReportTap {
+                reports,
+                read: VecDeque::new(),
+                write: VecDeque::new(),
+            },
+        );
     }
     let mut config = RTCConfigurationBuilder::new().with_ice_servers(cfg.ice_servers.clone());
     if cfg.relay_only {
@@ -615,7 +707,10 @@ impl DownStats {
 
 // shortcut: Galène sends its own sender reports to subscribers and derives the RTT from
 // them with these; here the rtc interceptor sends sender reports, so nothing uses them yet.
-#[allow(dead_code, reason = "nothing reads the time offset yet: see the shortcut above")]
+#[allow(
+    dead_code,
+    reason = "nothing reads the time offset yet: see the shortcut above"
+)]
 impl DownStats {
     pub fn set_time_offset(&self, ntp: u64, rtp: u32) {
         self.remote_ntp.store(ntp, Relaxed);
@@ -680,9 +775,14 @@ impl UpTrack {
         if self.kind != RtpCodecKind::Video {
             return;
         }
-        let start = galene_rtputil::codecs::keyframe(&self.codec.mime_type, &p.payload) == Some(true);
+        let start =
+            galene_rtputil::codecs::keyframe(&self.codec.mime_type, &p.payload) == Some(true);
         let mut cache = self.keyframe.lock();
-        if start && cache.first().is_none_or(|f| f.header.timestamp != p.header.timestamp) {
+        if start
+            && cache
+                .first()
+                .is_none_or(|f| f.header.timestamp != p.header.timestamp)
+        {
             cache.clear();
             cache.push(p.clone());
         } else if !cache.is_empty() {
@@ -697,7 +797,9 @@ impl UpTrack {
     /// The cached keyframe sequence up to and including `last`, if `last` is in it.
     fn keyframe_until(&self, last: u16) -> Option<Vec<rtp::Packet>> {
         let cache = self.keyframe.lock();
-        let end = cache.iter().position(|p| p.header.sequence_number == last)?;
+        let end = cache
+            .iter()
+            .position(|p| p.header.sequence_number == last)?;
         Some(cache[..=end].to_vec())
     }
 
@@ -714,8 +816,10 @@ impl UpTrack {
         }
         let (remote, ssrc) = (self.remote.clone(), self.ssrc);
         tokio::spawn(async move {
-            let pli: Vec<Box<dyn rtcp::Packet>> =
-                vec![Box::new(PictureLossIndication { sender_ssrc: 0, media_ssrc: ssrc })];
+            let pli: Vec<Box<dyn rtcp::Packet>> = vec![Box::new(PictureLossIndication {
+                sender_ssrc: 0,
+                media_ssrc: ssrc,
+            })];
             let _ = remote.write_rtcp(pli).await;
         });
     }
@@ -735,12 +839,20 @@ impl UpTrack {
 
     /// Every packet from now on, for the recorder.
     pub fn subscribe(&self) -> broadcast::Receiver<rtp::Packet> {
-        self.packets.get_or_init(|| broadcast::channel(1024).0).subscribe()
+        self.packets
+            .get_or_init(|| broadcast::channel(1024).0)
+            .subscribe()
     }
 
     /// None if the packet can't be parsed.
     fn flags(&self, p: &rtp::Packet) -> Option<Flags> {
-        galene_rtputil::codecs::payload_flags(&self.codec.mime_type, p.header.sequence_number, p.header.marker, &p.payload).ok()
+        galene_rtputil::codecs::payload_flags(
+            &self.codec.mime_type,
+            p.header.sequence_number,
+            p.header.marker,
+            &p.payload,
+        )
+        .ok()
     }
 
     fn add_local(&self, stats: &Arc<DownStats>) {
@@ -853,7 +965,10 @@ impl UpConn {
     pub async fn gathered_description(&self, timeout: Duration) -> Option<String> {
         let mut gathered = self.gathered.clone();
         let _ = tokio::time::timeout(timeout, gathered.wait_for(|done| *done)).await;
-        self.pc.local_description().await.map(|d| sdp_out(self.mux_port, d.sdp))
+        self.pc
+            .local_description()
+            .await
+            .map(|d| sdp_out(self.mux_port, d.sdp))
     }
 
     /// Re-answers a new offer on the same connection (renegotiation, ICE restart).
@@ -864,7 +979,9 @@ impl UpConn {
             mids.extend(t.mid().await?);
         }
         check_offer(transceivers.len(), &mids, &offer)?;
-        self.pc.set_remote_description(RTCSessionDescription::offer(offer)?).await?;
+        self.pc
+            .set_remote_description(RTCSessionDescription::offer(offer)?)
+            .await?;
         let answer = self.pc.create_answer(None).await?;
         let sdp = answer.sdp.clone();
         self.pc.set_local_description(answer).await?;
@@ -888,7 +1005,10 @@ pub struct Claim(String);
 impl Claim {
     /// Claims stream `id`: `None` while a connection publishes it.
     pub fn new(id: &str) -> Option<Claim> {
-        PUBLISHERS.lock().insert(id.to_owned()).then(|| Claim(id.to_owned()))
+        PUBLISHERS
+            .lock()
+            .insert(id.to_owned())
+            .then(|| Claim(id.to_owned()))
     }
 }
 
@@ -899,7 +1019,10 @@ impl Drop for Claim {
 }
 
 /// Builds an up connection from the client's offer and returns it with our answer.
-#[allow(clippy::too_many_arguments, reason = "the stream's names, its offer and its two callbacks")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the stream's names, its offer and its two callbacks"
+)]
 pub async fn new_up_conn(
     cfg: &PcConfig,
     id: &str,
@@ -911,10 +1034,17 @@ pub async fn new_up_conn(
     on_push: OnPush,
 ) -> Result<(Arc<UpConn>, String)> {
     check_offer(0, &[], &offer)?;
-    let claim = Claim::new(id).ok_or_else(|| Error::Other("this stream id is someone else's".into()))?;
+    let claim =
+        Claim::new(id).ok_or_else(|| Error::Other("this stream id is someone else's".into()))?;
     let slot = Arc::new(OnceLock::new());
     let (gathered_tx, gathered) = tokio::sync::watch::channel(false);
-    let handler = Handler { id: id.to_owned(), sink, up: slot.clone(), gathered: gathered_tx, mux_port: None };
+    let handler = Handler {
+        id: id.to_owned(),
+        sink,
+        up: slot.clone(),
+        gathered: gathered_tx,
+        mux_port: None,
+    };
     let reports = Reports::default();
     let (pc, mux_port) = new_pc(cfg, handler, Some(reports.clone())).await?;
     let up = Arc::new(UpConn {
@@ -943,10 +1073,14 @@ pub async fn new_up_conn(
                 Some("m=video") => RtpCodecKind::Video,
                 _ => continue,
             };
-            let init = RTCRtpTransceiverInit { direction: RTCRtpTransceiverDirection::Recvonly, ..Default::default() };
+            let init = RTCRtpTransceiverInit {
+                direction: RTCRtpTransceiverDirection::Recvonly,
+                ..Default::default()
+            };
             pc.add_transceiver_from_kind(kind, Some(init)).await?;
         }
-        pc.set_remote_description(RTCSessionDescription::offer(offer)?).await?;
+        pc.set_remote_description(RTCSessionDescription::offer(offer)?)
+            .await?;
         let answer = pc.create_answer(None).await?;
         let sdp = answer.sdp.clone();
         pc.set_local_description(answer).await?;
@@ -991,9 +1125,17 @@ async fn read_loop(up: Arc<UpConn>, remote: Arc<dyn TrackRemote>) {
                 let layer = match layers.get(&ssrc) {
                     Some(l) => l.clone(),
                     None => {
-                        let Some(codec) = remote.codec(ssrc).await else { continue };
-                        let rid = remote.rid(ssrc).await.map(|r| r.to_string()).unwrap_or_default();
-                        let layered = ["video/vp8", "video/vp9"].iter().any(|c| codec.mime_type.eq_ignore_ascii_case(c));
+                        let Some(codec) = remote.codec(ssrc).await else {
+                            continue;
+                        };
+                        let rid = remote
+                            .rid(ssrc)
+                            .await
+                            .map(|r| r.to_string())
+                            .unwrap_or_default();
+                        let layered = ["video/vp8", "video/vp9"]
+                            .iter()
+                            .any(|c| codec.mime_type.eq_ignore_ascii_case(c));
                         let track = Arc::new(UpTrack {
                             kind,
                             codec,
@@ -1015,7 +1157,8 @@ async fn read_loop(up: Arc<UpConn>, remote: Arc<dyn TrackRemote>) {
                         {
                             let mut tracks = up.tracks.lock();
                             tracks.push(track.clone());
-                            tracks.sort_by_key(|t| (t.kind != RtpCodecKind::Audio, rid_rank(&t.rid)));
+                            tracks
+                                .sort_by_key(|t| (t.kind != RtpCodecKind::Audio, rid_rank(&t.rid)));
                         }
                         up.schedule_push();
                         track
@@ -1056,15 +1199,20 @@ async fn remb_loop(up: Weak<UpConn>) {
         let mut rate: u64 = 0;
         for t in &tracks {
             ssrcs.push(t.ssrc);
-            rate = sadd(rate, if t.kind == RtpCodecKind::Audio {
-                100 * 1024
-            } else if t.rid == "l" {
-                LOW_BITRATE
-            } else {
-                t.max_up_bitrate()
-            });
+            rate = sadd(
+                rate,
+                if t.kind == RtpCodecKind::Audio {
+                    100 * 1024
+                } else if t.rid == "l" {
+                    LOW_BITRATE
+                } else {
+                    t.max_up_bitrate()
+                },
+            );
         }
-        let Some(first) = tracks.iter().find(|t| t.kind == RtpCodecKind::Video) else { continue };
+        let Some(first) = tracks.iter().find(|t| t.kind == RtpCodecKind::Video) else {
+            continue;
+        };
         let remb: Vec<Box<dyn rtcp::Packet>> = vec![Box::new(ReceiverEstimatedMaximumBitrate {
             sender_ssrc: 0,
             bitrate: rate.min(MAX_BITRATE) as f32,
@@ -1110,14 +1258,23 @@ pub struct DownTrack {
 impl Drop for DownTrack {
     fn drop(&mut self) {
         self.task.abort();
-        self.remote.sinks.lock().retain(|s| !Arc::ptr_eq(s, &self.sink));
+        self.remote
+            .sinks
+            .lock()
+            .retain(|s| !Arc::ptr_eq(s, &self.sink));
     }
 }
 
 impl DownConn {
     pub async fn new(cfg: &PcConfig, remote: Arc<UpConn>, sink: EventSink) -> Result<Self> {
         let gathered = tokio::sync::watch::channel(false).0;
-        let handler = Handler { id: remote.id.clone(), sink, up: Arc::default(), gathered, mux_port: None };
+        let handler = Handler {
+            id: remote.id.clone(),
+            sink,
+            up: Arc::default(),
+            gathered,
+            mux_port: None,
+        };
         let (pc, mux_port) = new_pc(cfg, handler, None).await?;
         Ok(DownConn {
             id: remote.id.clone(),
@@ -1133,7 +1290,11 @@ impl DownConn {
     }
 
     /// Makes this connection carry exactly `wanted`; true if anything changed.
-    pub async fn replace_tracks(&mut self, wanted: &[Arc<UpTrack>], limit_sid: bool) -> Result<bool> {
+    pub async fn replace_tracks(
+        &mut self,
+        wanted: &[Arc<UpTrack>],
+        limit_sid: bool,
+    ) -> Result<bool> {
         let changed = self.replace_tracks_inner(wanted).await?;
         for t in &self.tracks {
             t.limit_sid.store(limit_sid, Relaxed);
@@ -1145,7 +1306,10 @@ impl DownConn {
         let mut changed = false;
         let mut i = 0;
         while i < self.tracks.len() {
-            if wanted.iter().any(|w| Arc::ptr_eq(w, &self.tracks[i].remote)) {
+            if wanted
+                .iter()
+                .any(|w| Arc::ptr_eq(w, &self.tracks[i].remote))
+            {
                 i += 1;
                 continue;
             }
@@ -1168,18 +1332,24 @@ impl DownConn {
             rtcp_feedback: feedback(remote.kind == RtpCodecKind::Video),
             ..remote.codec.clone()
         };
-        let pt = codec_payload_type(&codec.mime_type, &codec.sdp_fmtp_line).ok_or_else(|| {
-            Error::Other(format!("unsupported codec {}", codec.mime_type))
-        })?;
+        let pt = codec_payload_type(&codec.mime_type, &codec.sdp_fmtp_line)
+            .ok_or_else(|| Error::Other(format!("unsupported codec {}", codec.mime_type)))?;
         let ssrc = NEXT_SSRC.fetch_add(1, Relaxed);
         let stream_id = if remote.stream_id.is_empty() || remote.stream_id == "-" {
             self.remote.label.clone()
         } else {
             remote.stream_id.clone()
         };
-        let track_id = if remote.track_id.is_empty() { format!("{:?}", remote.kind).to_lowercase() } else { remote.track_id.clone() };
+        let track_id = if remote.track_id.is_empty() {
+            format!("{:?}", remote.kind).to_lowercase()
+        } else {
+            remote.track_id.clone()
+        };
         let encoding = RTCRtpEncodingParameters {
-            rtp_coding_parameters: RTCRtpCodingParameters { ssrc: Some(ssrc), ..Default::default() },
+            rtp_coding_parameters: RTCRtpCodingParameters {
+                ssrc: Some(ssrc),
+                ..Default::default()
+            },
             codec,
             ..Default::default()
         };
@@ -1190,8 +1360,14 @@ impl DownConn {
             remote.kind,
             vec![encoding],
         )));
-        let init = RTCRtpTransceiverInit { direction: RTCRtpTransceiverDirection::Sendonly, ..Default::default() };
-        let transceiver = self.pc.add_transceiver_from_track(local.clone(), Some(init)).await?;
+        let init = RTCRtpTransceiverInit {
+            direction: RTCRtpTransceiverDirection::Sendonly,
+            ..Default::default()
+        };
+        let transceiver = self
+            .pc
+            .add_transceiver_from_track(local.clone(), Some(init))
+            .await?;
         // RED carries Opus frames: offered alone, the subscriber would refuse the section.
         if remote.codec.mime_type.eq_ignore_ascii_case("audio/red") {
             let prefs = codecs_from_name("red")
@@ -1199,13 +1375,22 @@ impl DownConn {
                 .chain(codecs_from_name("opus"))
                 .filter_map(|c| {
                     let payload_type = codec_payload_type(&c.mime_type, &c.sdp_fmtp_line)?;
-                    Some(RTCRtpCodecParameters { rtp_codec: c, payload_type })
+                    Some(RTCRtpCodecParameters {
+                        rtp_codec: c,
+                        payload_type,
+                    })
                 })
                 .collect();
             transceiver.set_codec_preferences(prefs).await?;
         }
-        let sender = transceiver.sender().await?.ok_or(Error::ErrRTPSenderNotExisted)?;
-        let stats = Arc::new(DownStats { screen: self.remote.label == "screenshare", ..Default::default() });
+        let sender = transceiver
+            .sender()
+            .await?
+            .ok_or(Error::ErrRTPSenderNotExisted)?;
+        let stats = Arc::new(DownStats {
+            screen: self.remote.label == "screenshare",
+            ..Default::default()
+        });
         remote.add_local(&stats);
         let limit_sid = Arc::new(AtomicBool::new(false));
         let sink = Arc::new(DownSink {
@@ -1219,7 +1404,14 @@ impl DownConn {
         });
         remote.sinks.lock().push(sink.clone());
         let task = tokio::spawn(read_feedback(remote.clone(), sink.clone()));
-        self.tracks.push(DownTrack { remote, sender, sink, task, stats, limit_sid });
+        self.tracks.push(DownTrack {
+            remote,
+            sender,
+            sink,
+            task,
+            stats,
+            limit_sid,
+        });
         Ok(())
     }
 
@@ -1231,7 +1423,12 @@ impl DownConn {
             return Ok(None);
         }
         self.negotiation = Negotiation::Unneeded;
-        let offer = self.pc.create_offer(Some(RTCOfferOptions { ice_restart: want == Negotiation::RestartIce })).await?;
+        let offer = self
+            .pc
+            .create_offer(Some(RTCOfferOptions {
+                ice_restart: want == Negotiation::RestartIce,
+            }))
+            .await?;
         let sdp = offer.sdp.clone();
         self.pc.set_local_description(offer).await?;
         self.have_local_offer = true;
@@ -1240,7 +1437,9 @@ impl DownConn {
 
     pub async fn got_answer(&mut self, sdp: String) -> Result<()> {
         check_sdp(&sdp)?;
-        self.pc.set_remote_description(RTCSessionDescription::answer(sdp)?).await?;
+        self.pc
+            .set_remote_description(RTCSessionDescription::answer(sdp)?)
+            .await?;
         self.have_local_offer = false;
         for c in self.pending_ice.take().unwrap_or_default() {
             let _ = self.pc.add_ice_candidate(c).await;
@@ -1313,13 +1512,27 @@ impl Layers {
     /// Filters and rewrites one packet; None if it must not be sent. Publishes the
     /// resulting layers to `stats`.
     /// `f` is the packet's flags, None if it couldn't be parsed.
-    fn process(&mut self, f: Option<Flags>, p: rtp::Packet, up: &UpTrack, stats: &DownStats, limit_sid: bool) -> Option<rtp::Packet> {
+    fn process(
+        &mut self,
+        f: Option<Flags>,
+        p: rtp::Packet,
+        up: &UpTrack,
+        stats: &DownStats,
+        limit_sid: bool,
+    ) -> Option<rtp::Packet> {
         let p = self.process_inner(f, p, up, stats, limit_sid);
         stats.set_layer_info(self.info(limit_sid));
         p
     }
 
-    fn process_inner(&mut self, f: Option<Flags>, mut p: rtp::Packet, up: &UpTrack, stats: &DownStats, limit_sid: bool) -> Option<rtp::Packet> {
+    fn process_inner(
+        &mut self,
+        f: Option<Flags>,
+        mut p: rtp::Packet,
+        up: &UpTrack,
+        stats: &DownStats,
+        limit_sid: bool,
+    ) -> Option<rtp::Packet> {
         if limit_sid {
             self.wanted_sid = 0;
         }
@@ -1342,7 +1555,11 @@ impl Layers {
                 }
                 self.max_sid = f.sid;
             }
-            self.adjust(limit_sid, stats.get_max_bitrate().0, stats.rate.estimate() * 8);
+            self.adjust(
+                limit_sid,
+                stats.get_max_bitrate().0,
+                stats.rate.estimate() * 8,
+            );
         }
         if f.start && self.tid != self.wanted_tid {
             if f.keyframe || self.wanted_tid < self.tid {
@@ -1374,7 +1591,15 @@ impl Layers {
             let mut buf = Vec::with_capacity(12 + p.payload.len());
             buf.extend_from_slice(&[0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
             buf.extend_from_slice(&p.payload);
-            if galene_rtputil::codecs::rewrite_packet(&up.codec.mime_type, &mut buf, false, seqno, pid_delta).is_ok() {
+            if galene_rtputil::codecs::rewrite_packet(
+                &up.codec.mime_type,
+                &mut buf,
+                false,
+                seqno,
+                pid_delta,
+            )
+            .is_ok()
+            {
                 p.payload = buf.split_off(12).into();
             }
         }
@@ -1436,7 +1661,12 @@ impl DownSink {
             match backlog {
                 Some(b) => {
                     for q in b.into_iter().skip(1) {
-                        let q = if up.layered { st.layers.process(up.flags(&q), q, up, &self.stats, limit_sid) } else { Some(q) };
+                        let q = if up.layered {
+                            st.layers
+                                .process(up.flags(&q), q, up, &self.stats, limit_sid)
+                        } else {
+                            Some(q)
+                        };
                         if let Some(q) = q {
                             self.write(q);
                         }
@@ -1446,7 +1676,12 @@ impl DownSink {
             }
             return;
         }
-        let q = if up.layered { st.layers.process(flags, p.clone(), up, &self.stats, limit_sid) } else { Some(p.clone()) };
+        let q = if up.layered {
+            st.layers
+                .process(flags, p.clone(), up, &self.stats, limit_sid)
+        } else {
+            Some(p.clone())
+        };
         if let Some(q) = q
             && !self.write(q)
         {
@@ -1463,7 +1698,9 @@ async fn read_feedback(up: Arc<UpTrack>, sink: Arc<DownSink>) {
     loop {
         sink.bound.notified().await;
         while let Some(event) = sink.out.poll().await {
-            let TrackLocalEvent::OnRtcpPacket(rtcp) = event else { continue };
+            let TrackLocalEvent::OnRtcpPacket(rtcp) = event else {
+                continue;
+            };
             let mut adjust = false;
             for p in rtcp {
                 let a = p.as_any();
@@ -1489,7 +1726,11 @@ async fn read_feedback(up: Arc<UpTrack>, sink: Arc<DownSink>) {
             if adjust && up.layered {
                 let limit_sid = sink.limit_sid.load(Relaxed);
                 let mut st = sink.state.lock();
-                st.layers.adjust(limit_sid, stats.get_max_bitrate().0, stats.rate.estimate() * 8);
+                st.layers.adjust(
+                    limit_sid,
+                    stats.get_max_bitrate().0,
+                    stats.rate.estimate() * 8,
+                );
                 stats.set_layer_info(st.layers.info(limit_sid));
             }
         }
@@ -1506,8 +1747,14 @@ mod tests {
     fn payload_types_match_galene() {
         assert_eq!(codec_payload_type("video/VP8", ""), Some(96));
         assert_eq!(codec_payload_type("video/VP9", "profile-id=2"), Some(100));
-        assert_eq!(codec_payload_type("video/H264", "packetization-mode=1;profile-level-id=42e01f"), Some(108));
-        assert_eq!(codec_payload_type("video/H264", "profile-level-id=640c1f"), None);
+        assert_eq!(
+            codec_payload_type("video/H264", "packetization-mode=1;profile-level-id=42e01f"),
+            Some(108)
+        );
+        assert_eq!(
+            codec_payload_type("video/H264", "profile-level-id=640c1f"),
+            None
+        );
         assert_eq!(codec_payload_type("audio/opus", ""), Some(111));
         assert!(media_engine(&["vp8".into(), "vp9".into(), "h264".into(), "opus".into()]).is_ok());
     }
@@ -1517,7 +1764,10 @@ mod tests {
         let camera = DownStats::default();
         camera.max_remb_bitrate.set(150_000);
         assert_eq!(camera.get_max_bitrate().0, 150_000);
-        let screen = DownStats { screen: true, ..Default::default() };
+        let screen = DownStats {
+            screen: true,
+            ..Default::default()
+        };
         screen.max_remb_bitrate.set(150_000);
         assert_eq!(screen.get_max_bitrate().0, 512 * 1024);
         // Loss still does: 20 % lost takes a tenth off.
@@ -1541,10 +1791,21 @@ mod tests {
     #[test]
     fn only_audio_and_video_sections() {
         let ok = |offer: &str| check_offer(0, &[], offer).is_ok();
-        assert!(ok("v=0\r\nm=audio 9 x 0\r\na=mid:0\r\nm=video 0 x 96\r\na=mid:1\r\n"));
+        assert!(ok(
+            "v=0\r\nm=audio 9 x 0\r\na=mid:0\r\nm=video 0 x 96\r\na=mid:1\r\n"
+        ));
         // A data channel, as webrtc would read it: after a bare \r, or with more spaces.
-        for application in ["m=application 9 UDP/DTLS/SCTP webrtc-datachannel", "\rm=application 9 x y", "m=  application 9 x y"] {
-            assert!(!ok(&format!("v=0\r\nm=audio 9 x 0\r\na=mid:0\r\n{application}\r\na=mid:1\r\n")), "{application:?}");
+        for application in [
+            "m=application 9 UDP/DTLS/SCTP webrtc-datachannel",
+            "\rm=application 9 x y",
+            "m=  application 9 x y",
+        ] {
+            assert!(
+                !ok(&format!(
+                    "v=0\r\nm=audio 9 x 0\r\na=mid:0\r\n{application}\r\na=mid:1\r\n"
+                )),
+                "{application:?}"
+            );
         }
         for other in ["m=text 9 x 0", "m=Audio 9 x 0", "m=", "m=audiovideo 9 x 0"] {
             assert!(!ok(&format!("v=0\r\n{other}\r\n")), "{other:?}");

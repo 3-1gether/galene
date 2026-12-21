@@ -54,7 +54,9 @@ fn join_error(e: Error) -> JoinError {
     match e {
         Error::NotFound => JoinError::NotFound,
         Error::UsernameRequired => JoinError::NeedUsername(e.to_string()),
-        Error::NotAuthorised(NotAuthorised::DuplicateUsername) => JoinError::DuplicateUsername(e.to_string()),
+        Error::NotAuthorised(NotAuthorised::DuplicateUsername) => {
+            JoinError::DuplicateUsername(e.to_string())
+        }
         Error::NotAuthorised(_) => JoinError::NotAuthorised(e.to_string()),
         e => JoinError::Internal(e.to_string()),
     }
@@ -66,7 +68,9 @@ pub fn read_desc(name: &str) -> Result<Arc<Desc>, JoinError> {
 
 /// Whether the description on disk is still the one we have.
 pub fn desc_unchanged(name: &str, desc: &Desc) -> bool {
-    store().get_description(name).is_ok_and(|d| d.same_version(desc))
+    store()
+        .get_description(name)
+        .is_ok_and(|d| d.same_version(desc))
 }
 
 pub fn user_exists(desc: &Desc, username: &str) -> bool {
@@ -74,15 +78,33 @@ pub fn user_exists(desc: &Desc, username: &str) -> bool {
 }
 
 /// Checks credentials against a group's description; returns username and permissions.
-pub fn get_permission(desc: &Desc, group: &str, creds: &Creds) -> Result<(String, Vec<String>), JoinError> {
-    desc.get_permission(group, creds, &conf().canonical_host, &tokens()).map_err(join_error)
+pub fn get_permission(
+    desc: &Desc,
+    group: &str,
+    creds: &Creds,
+) -> Result<(String, Vec<String>), JoinError> {
+    desc.get_permission(group, creds, &conf().canonical_host, &tokens())
+        .map_err(join_error)
 }
 
 /// Whether `user`/`password`, sent by `sender`, grant `perm` in `group` (basic auth on
 /// /recordings/).
-pub fn has_permission_with_password(group: &str, user: &str, password: &str, perm: &str, sender: Option<IpAddr>) -> bool {
-    let Ok(desc) = store().get_description(group) else { return false };
-    let creds = Creds { username: Some(user.to_owned()), password: password.to_owned(), sender, ..Default::default() };
+pub fn has_permission_with_password(
+    group: &str,
+    user: &str,
+    password: &str,
+    perm: &str,
+    sender: Option<IpAddr>,
+) -> bool {
+    let Ok(desc) = store().get_description(group) else {
+        return false;
+    };
+    let creds = Creds {
+        username: Some(user.to_owned()),
+        password: password.to_owned(),
+        sender,
+        ..Default::default()
+    };
     match desc.get_permission(group, &creds, &conf().canonical_host, &tokens()) {
         Ok((_, perms)) => perms.iter().any(|p| p == perm),
         Err(Error::NotAuthorised(_)) => {
@@ -149,7 +171,9 @@ fn error(m: impl ToString) -> TokenError {
 
 /// parseStatefulToken in Go: only these fields; times are RFC 3339 or milliseconds from now.
 fn parse_token(v: Option<&Value>) -> Result<(Stateful, bool), TokenError> {
-    let Some(Value::Object(m)) = v else { return Err(error("bad token value")) };
+    let Some(Value::Object(m)) = v else {
+        return Err(error("bad token value"));
+    };
     let string = |k: &str| match m.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.clone())),
@@ -157,12 +181,16 @@ fn parse_token(v: Option<&Value>) -> Result<(Stateful, bool), TokenError> {
     };
     let time = |k: &str| match m.get(k) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
-            .map(Some)
-            .map_err(|_| error("bad time value")),
+        Some(Value::String(s)) => {
+            OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+                .map(Some)
+                .map_err(|_| error("bad time value"))
+        }
         Some(Value::Number(n)) => {
             let ms = n.as_f64().unwrap_or_default() as i64;
-            Ok(Some(OffsetDateTime::now_utc() + time::Duration::milliseconds(ms)))
+            Ok(Some(
+                OffsetDateTime::now_utc() + time::Duration::milliseconds(ms),
+            ))
         }
         _ => Err(error("bad time value")),
     };
@@ -170,7 +198,11 @@ fn parse_token(v: Option<&Value>) -> Result<(Stateful, bool), TokenError> {
         None | Some(Value::Null) => None,
         Some(Value::Array(a)) => Some(
             a.iter()
-                .map(|p| p.as_str().map(str::to_owned).ok_or_else(|| error("bad string list")))
+                .map(|p| {
+                    p.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| error("bad string list"))
+                })
                 .collect::<Result<Vec<_>, _>>()?,
         ),
         _ => return Err(error("bad string list")),
@@ -192,7 +224,12 @@ fn to_json(t: &Stateful) -> TokenResult {
     serde_json::to_value(t).map_err(error)
 }
 
-pub fn make_token(g: &Group, username: &str, perms: &[String], value: Option<&Value>) -> TokenResult {
+pub fn make_token(
+    g: &Group,
+    username: &str,
+    perms: &[String],
+    value: Option<&Value>,
+) -> TokenResult {
     let has = |p: &str| perms.iter().any(|x| x == p);
     if !has("token") {
         return Err(TokenError::NotAuthorised);
@@ -255,7 +292,10 @@ mod tests {
 
     #[test]
     fn token_values() {
-        let (t, perms) = parse_token(Some(&json!({"group": "g", "expires": 60000, "permissions": ["present"]}))).unwrap();
+        let (t, perms) = parse_token(Some(
+            &json!({"group": "g", "expires": 60000, "permissions": ["present"]}),
+        ))
+        .unwrap();
         assert_eq!(t.group, "g");
         assert!(perms);
         assert!(t.expires.unwrap() > OffsetDateTime::now_utc());
@@ -268,10 +308,19 @@ mod tests {
     #[test]
     fn token_errors() {
         let told = |r: TokenResult| r.map_err(|e| (e.kind(), e.to_string())).unwrap_err();
-        assert_eq!(told(edit_token(&[], None)), ("not-authorised", "not authorised".into()));
+        assert_eq!(
+            told(edit_token(&[], None)),
+            ("not-authorised", "not authorised".into())
+        );
         let perms = ["op".to_owned(), "token".to_owned()];
-        assert_eq!(told(edit_token(&perms, None)), ("error", "bad token value".into()));
-        assert_eq!(told(edit_token(&perms, Some(&json!({"group": "g"})))), ("error", "this field cannot be edited".into()));
+        assert_eq!(
+            told(edit_token(&perms, None)),
+            ("error", "bad token value".into())
+        );
+        assert_eq!(
+            told(edit_token(&perms, Some(&json!({"group": "g"})))),
+            ("error", "this field cannot be edited".into())
+        );
     }
 }
 

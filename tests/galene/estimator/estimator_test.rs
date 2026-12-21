@@ -21,13 +21,23 @@ fn test_estimator() {
 
     let (total_p, total_b) = e.totals();
     assert!(total_p == 2, "Expected 2, got {}", total_p);
-    assert!(total_b == 42 + 128, "Expected {}, got {}", 42 + 128, total_b);
+    assert!(
+        total_b == 42 + 128,
+        "Expected {}, got {}",
+        42 + 128,
+        total_b
+    );
 
     e.accumulate(12);
 
     let (total_p, total_b) = e.totals();
     assert!(total_p == 3, "Expected 2, got {}", total_p);
-    assert!(total_b == 42 + 128 + 12, "Expected {}, got {}", 42 + 128, total_b);
+    assert!(
+        total_b == 42 + 128 + 12,
+        "Expected {}, got {}",
+        42 + 128,
+        total_b
+    );
 }
 
 #[test]

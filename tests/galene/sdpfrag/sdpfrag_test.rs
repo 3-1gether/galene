@@ -200,8 +200,18 @@ fn test_parse_sdp_frag() {
         frag.username_fragment,
         frag.password
     );
-    assert_eq!(frag.candidates.len(), 0, "Expected 0, got {}", frag.candidates.len());
-    assert_eq!(frag.media_descriptions.len(), 1, "Expected 1, got {}", frag.media_descriptions.len());
+    assert_eq!(
+        frag.candidates.len(),
+        0,
+        "Expected 0, got {}",
+        frag.candidates.len()
+    );
+    assert_eq!(
+        frag.media_descriptions.len(),
+        1,
+        "Expected 1, got {}",
+        frag.media_descriptions.len()
+    );
     assert_eq!(
         frag.media_descriptions[0].candidates.len(),
         2,
@@ -252,7 +262,10 @@ fn test_patch_sdp_one(sdp_offer: &str, sdp_frag: &str, ufrag: &str, ncandidates:
     }
 
     let (ss, _) = patch_sdp(s, &f);
-    let u = ss.media_descriptions[0].attribute("ice-ufrag").flatten().unwrap_or_default();
+    let u = ss.media_descriptions[0]
+        .attribute("ice-ufrag")
+        .flatten()
+        .unwrap_or_default();
     assert_eq!(u, ufrag, "UFrag mismatch: {u} and {ufrag}");
 
     let mut nc = 0;
@@ -269,7 +282,10 @@ fn test_patch_sdp_one(sdp_offer: &str, sdp_frag: &str, ufrag: &str, ncandidates:
             }
         }
     }
-    assert_eq!(nc, ncandidates, "Candidate mismatch: got {nc}, expected {ncandidates}");
+    assert_eq!(
+        nc, ncandidates,
+        "Candidate mismatch: got {nc}, expected {ncandidates}"
+    );
 }
 
 #[test]

@@ -94,11 +94,19 @@ fn test_cache() {
     let l = cache.get(13, &mut []);
     assert!(l == buf1.len() as u16, "Couldn't retrieve length");
     let l = cache.get_at(13, i1, &mut buf);
-    assert!(buf[..usize::from(l)] == buf1[..], "Couldn't get 13 at {}", i1);
+    assert!(
+        buf[..usize::from(l)] == buf1[..],
+        "Couldn't get 13 at {}",
+        i1
+    );
     let l = cache.get(17, &mut buf);
     assert!(buf[..usize::from(l)] == buf2[..], "Couldn't get 17");
     let l = cache.get_at(17, i2, &mut buf);
-    assert!(buf[..usize::from(l)] == buf2[..], "Couldn't get 17 at {}", i2);
+    assert!(
+        buf[..usize::from(l)] == buf2[..],
+        "Couldn't get 17 at {}",
+        i2
+    );
 
     let l = cache.get(42, &mut buf);
     assert!(l == 0, "Creation ex nihilo");
@@ -152,7 +160,13 @@ fn test_cache_grow() {
             expected = (i - 16) as u16;
         }
         let got = lock(&cache.inner).entries[i].seqno;
-        assert!(got == expected, "At {}, got {}, expected {}", i, got, expected);
+        assert!(
+            got == expected,
+            "At {}, got {}, expected {}",
+            i,
+            got,
+            expected
+        );
     }
 }
 
@@ -171,7 +185,13 @@ fn test_cache_shrink() {
             expected = (i + 4) as u16;
         }
         let got = lock(&cache.inner).entries[i].seqno;
-        assert!(got == expected, "At {}, got {}, expected {}", i, got, expected);
+        assert!(
+            got == expected,
+            "At {}, got {}, expected {}",
+            i,
+            got,
+            expected
+        );
     }
 }
 
@@ -210,7 +230,12 @@ fn test_bitmap() {
 
     value = shr(value, first.wrapping_sub(42));
     let bitmap = lock(&cache.inner).bitmap.bitmap;
-    assert!(value as u32 == bitmap, "Got {:b}, expected {:b}", bitmap, value);
+    assert!(
+        value as u32 == bitmap,
+        "Got {:b}, expected {:b}",
+        bitmap,
+        value
+    );
 }
 
 #[test]
@@ -232,7 +257,12 @@ fn test_bitmap_wrap() {
 
     value = shr(value, first.wrapping_sub(42));
     let bitmap = lock(&cache.inner).bitmap.bitmap;
-    assert!(value as u32 == bitmap, "Got {:b}, expected {:b}", bitmap, value);
+    assert!(
+        value as u32 == bitmap,
+        "Got {:b}, expected {:b}",
+        bitmap,
+        value
+    );
 }
 
 #[test]
@@ -314,7 +344,14 @@ fn test_to_bitmap() {
     let l: Vec<u16> = vec![18, 19, 32, 38];
     let bb = (1 | 1 << (32 - 18 - 1)) as u16;
     let (f, b, r) = to_bitmap(&l).unwrap();
-    assert!(f == 18 && b == bb, "Expected {} {}, Got {} {}", 18, bb, f, b);
+    assert!(
+        f == 18 && b == bb,
+        "Expected {} {}, Got {} {}",
+        18,
+        bb,
+        f,
+        b
+    );
     assert!(r.len() == 1 && r[0] == 38, "Expected [38], got {:?}", r);
 
     let (f2, b2, r2) = to_bitmap(r).unwrap();

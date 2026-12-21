@@ -1,0 +1,2 @@
+# Google Rust style guide: at most 100 columns. Its other options need nightly rustfmt.
+max_width = 100

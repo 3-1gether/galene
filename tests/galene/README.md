@@ -7,7 +7,8 @@ Every `*_test.go` file of Galène is ported here as one Rust file at the same re
 **Rules**
 
 - These tests are the specification. Once a file is ported, it is never edited, weakened
-  or deleted. When one fails, fix the code under test, not the test.
+  or deleted. When one fails, fix the code under test, not the test. Only `cargo fmt` may
+  touch them: it changes the layout, never what a test does.
 - New tests are welcome, but they go elsewhere (next to the code), not in this directory.
 - A port may translate Go-only mechanics (types, helpers, `t.TempDir()`, goroutines) into
   their Rust equivalents, but never the checked values. Where Galène has a function the Rust

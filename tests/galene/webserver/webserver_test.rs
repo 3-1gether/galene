@@ -54,7 +54,10 @@ fn test_base() {
     config::init(dir.path(), dir.path());
 
     for &(p, t, h, res) in a {
-        let conf = Configuration { proxy_url: p.to_string(), ..Default::default() };
+        let conf = Configuration {
+            proxy_url: p.to_string(),
+            ..Default::default()
+        };
         let c = match serde_json::to_vec(&conf) {
             Ok(c) => c,
             Err(e) => panic!("Marshal: {e}"),
@@ -103,7 +106,10 @@ fn test_parse_split() {
 fn test_format_ice_server() {
     let a: Vec<(IceServer, &str)> = vec![
         (
-            IceServer { urls: vec!["stun:stun.example.org:3478".into()], ..Default::default() },
+            IceServer {
+                urls: vec!["stun:stun.example.org:3478".into()],
+                ..Default::default()
+            },
             "<stun:stun.example.org:3478>; rel=\"ice-server\"",
         ),
         (
@@ -128,7 +134,13 @@ fn test_format_ice_server() {
              username=\"toto\"; credential=\"titi\"; \
              credential-type=\"password\"",
         ),
-        (IceServer { urls: vec!["https://stun.example.org".into()], ..Default::default() }, ""),
+        (
+            IceServer {
+                urls: vec!["https://stun.example.org".into()],
+                ..Default::default()
+            },
+            "",
+        ),
     ];
 
     for (s, v) in &a {

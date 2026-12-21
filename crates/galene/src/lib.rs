@@ -111,7 +111,11 @@ impl Server {
             ice_servers: self
                 .ice_servers(Holder::Server)
                 .into_iter()
-                .map(|s| RTCIceServer { urls: s.urls, username: s.username, credential: s.credential })
+                .map(|s| RTCIceServer {
+                    urls: s.urls,
+                    username: s.username,
+                    credential: s.credential,
+                })
                 .collect(),
             relay_only: self.ice.relay_only(),
             udp_range: self.udp_range,
@@ -129,9 +133,14 @@ impl Server {
     /// credential names the user, so that a person's clients share their relays, or the client if
     /// it has no username.
     pub fn browser_ice(&self, username: &str, id: &str) -> Value {
-        let who = if username.is_empty() { Holder::Client(id) } else { Holder::User(username) };
+        let who = if username.is_empty() {
+            Holder::Client(id)
+        } else {
+            Holder::User(username)
+        };
         let mut conf = self.ice_cache.lock().browser.clone();
-        if let (Some(turn), Some(conf)) = (self.ice.turn_server().credential(who), conf.as_object_mut())
+        if let (Some(turn), Some(conf)) =
+            (self.ice.turn_server().credential(who), conf.as_object_mut())
             && let Value::Array(servers) = conf.entry("iceServers").or_insert(Value::Array(vec![]))
         {
             servers.push(turn.to_json());
@@ -200,7 +209,12 @@ fn parse_flags(args: impl Iterator<Item = String>) -> Result<Flags, String> {
                 Some(v) => Err(format!("invalid boolean value {v:?} for -{name}")),
             }
         };
-        let mut value = || inline.clone().or_else(|| args.next()).ok_or(format!("flag needs an argument: -{name}"));
+        let mut value = || {
+            inline
+                .clone()
+                .or_else(|| args.next())
+                .ok_or(format!("flag needs an argument: -{name}"))
+        };
         match name {
             "http" => f.http = value()?,
             "static" => f.static_dir = value()?,
@@ -235,7 +249,10 @@ fn parse_udp_range(s: &str) -> Result<UdpRange, String> {
         return Ok((None, None));
     }
     let Some((a, b)) = s.split_once('-') else {
-        return s.parse::<u16>().map(|p| (None, Some(p))).map_err(|e| format!("UDP: {e}"));
+        return s
+            .parse::<u16>()
+            .map(|p| (None, Some(p)))
+            .map_err(|e| format!("UDP: {e}"));
     };
     match (a.parse::<u16>(), b.parse::<u16>()) {
         (Ok(lo), Ok(hi)) if lo > 0 && lo <= hi => Ok((Some((lo, hi)), None)),
@@ -248,7 +265,10 @@ fn parse_udp_range(s: &str) -> Result<UdpRange, String> {
 fn without_addresses(line: &str) -> std::borrow::Cow<'_, str> {
     let part = |b: u8| b.is_ascii_hexdigit() || b == b'.' || b == b':';
     let bytes = line.as_bytes();
-    let edge = |i: Option<usize>| !i.and_then(|i| bytes.get(i)).is_some_and(|b| b.is_ascii_alphanumeric() || !b.is_ascii());
+    let edge = |i: Option<usize>| {
+        !i.and_then(|i| bytes.get(i))
+            .is_some_and(|b| b.is_ascii_alphanumeric() || !b.is_ascii())
+    };
     let (mut out, mut done, mut i) = (String::new(), 0, 0);
     while i < bytes.len() {
         if !part(bytes[i]) {
@@ -259,7 +279,11 @@ fn without_addresses(line: &str) -> std::borrow::Cow<'_, str> {
         let end = i + bytes[i..].iter().take_while(|&&b| part(b)).count();
         let found = (i..end)
             .flat_map(|a| (a + 2..=end.min(a + 45)).map(move |b| (a, b)))
-            .filter(|&(a, b)| edge(a.checked_sub(1)) && edge(Some(b)) && line[a..b].parse::<std::net::IpAddr>().is_ok())
+            .filter(|&(a, b)| {
+                edge(a.checked_sub(1))
+                    && edge(Some(b))
+                    && line[a..b].parse::<std::net::IpAddr>().is_ok()
+            })
             .max_by_key(|&(a, b)| b - a);
         match found {
             Some((a, b)) => {
@@ -282,7 +306,11 @@ struct Logger;
 
 /// The turn crate logs an error for each datagram it can't use, which whoever holds a relay can
 /// send by the million: it gets a few lines a minute.
-static TURN_LINES: Mutex<Quota> = Mutex::new(Quota { start: None, lines: 0, dropped: 0 });
+static TURN_LINES: Mutex<Quota> = Mutex::new(Quota {
+    start: None,
+    lines: 0,
+    dropped: 0,
+});
 
 /// Lines let through in the minute from `start`, and those dropped since the last one.
 struct Quota {
@@ -294,7 +322,10 @@ struct Quota {
 impl Quota {
     /// Whether a line may be written at `now`, and if so how many were dropped before it.
     fn take(&mut self, now: std::time::Instant) -> Option<u64> {
-        if self.start.is_none_or(|start| now.duration_since(start) >= Duration::from_secs(60)) {
+        if self
+            .start
+            .is_none_or(|start| now.duration_since(start) >= Duration::from_secs(60))
+        {
             (self.start, self.lines) = (Some(now), 0);
         }
         if self.lines == 10 {
@@ -309,7 +340,12 @@ impl Quota {
 impl log::Log for Logger {
     fn enabled(&self, m: &log::Metadata) -> bool {
         let ours = m.target().starts_with("galene") || m.target().starts_with(app().name);
-        m.level() <= if ours { log::Level::Info } else { log::Level::Error }
+        m.level()
+            <= if ours {
+                log::Level::Info
+            } else {
+                log::Level::Error
+            }
     }
     fn log(&self, r: &log::Record) {
         if !self.enabled(r.metadata()) {
@@ -349,13 +385,20 @@ pub fn main(app: App) {
             let _ = setrlimit(Resource::RLIMIT_NOFILE, hard, hard);
         }
     }
-    tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime").block_on(run());
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+        .block_on(run());
 }
 
 async fn run() {
     let _ = log::set_logger(&Logger).map(|()| log::set_max_level(log::LevelFilter::Info));
     galene_config::throttle::enable(true);
-    #[allow(deprecated, reason = "the non-deprecated provider needs aws-lc; ring keeps the build C-free")]
+    #[allow(
+        deprecated,
+        reason = "the non-deprecated provider needs aws-lc; ring keeps the build C-free"
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let flags = match parse_flags(std::env::args().skip(1)) {
         Ok(f) => f,
@@ -442,7 +485,10 @@ async fn run() {
 async fn relay_test() {
     let start = std::time::Instant::now();
     match server().ice.relay_test(Duration::from_secs(20)).await {
-        Ok(rtt) => log::info!("Relay test successful in {:?}, RTT = {rtt:?}", start.elapsed()),
+        Ok(rtt) => log::info!(
+            "Relay test successful in {:?}, RTT = {rtt:?}",
+            start.elapsed()
+        ),
         Err(e) => {
             log::info!("Relay test failed: {e}");
             log::info!("Perhaps you didn't configure a TURN server?");
@@ -452,7 +498,8 @@ async fn relay_test() {
 
 async fn shutdown_signal() {
     let ctrl_c = tokio::signal::ctrl_c();
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("SIGTERM handler");
     tokio::select! {
         _ = ctrl_c => {}
         _ = term.recv() => {}
@@ -493,31 +540,61 @@ mod tests {
     use super::*;
 
     fn args(s: &str) -> impl Iterator<Item = String> {
-        s.split_whitespace().map(String::from).collect::<Vec<_>>().into_iter()
+        s.split_whitespace()
+            .map(String::from)
+            .collect::<Vec<_>>()
+            .into_iter()
     }
 
     #[test]
     fn no_address_reaches_the_log() {
         let masked = |s: &str| without_addresses(s).into_owned();
-        assert_eq!(masked("listening on 203.0.113.7:8444"), "listening on <address>:8444");
-        assert_eq!(masked("dial [2001:db8::1]:3478: refused"), "dial [<address>]:3478: refused");
-        assert_eq!(masked("turn:198.51.100.2:1194?transport=tcp"), "turn:<address>:1194?transport=tcp");
+        assert_eq!(
+            masked("listening on 203.0.113.7:8444"),
+            "listening on <address>:8444"
+        );
+        assert_eq!(
+            masked("dial [2001:db8::1]:3478: refused"),
+            "dial [<address>]:3478: refused"
+        );
+        assert_eq!(
+            masked("turn:198.51.100.2:1194?transport=tcp"),
+            "turn:<address>:1194?transport=tcp"
+        );
         assert_eq!(masked("from ::ffff:192.0.2.1."), "from <address>.");
         assert_eq!(masked("192.0.2.1 and fe80::1"), "<address> and <address>");
         assert_eq!(masked("udp4:192.0.2.9:80"), "udp4:<address>:80");
         // Not addresses: times, versions, Rust paths, ids.
-        for s in ["at 22:13:05", "version 0.1.1", "std::io::Error in galene::web", "id a1b2c3 port 8444", "héllo: é::é", ""] {
-            assert!(matches!(without_addresses(s), std::borrow::Cow::Borrowed(_)), "{s}");
+        for s in [
+            "at 22:13:05",
+            "version 0.1.1",
+            "std::io::Error in galene::web",
+            "id a1b2c3 port 8444",
+            "héllo: é::é",
+            "",
+        ] {
+            assert!(
+                matches!(without_addresses(s), std::borrow::Cow::Borrowed(_)),
+                "{s}"
+            );
         }
     }
 
     #[test]
     fn few_turn_lines() {
-        let mut quota = Quota { start: None, lines: 0, dropped: 0 };
+        let mut quota = Quota {
+            start: None,
+            lines: 0,
+            dropped: 0,
+        };
         let t = std::time::Instant::now();
         assert!((0..10).all(|_| quota.take(t) == Some(0)));
         assert!((0..5).all(|_| quota.take(t + Duration::from_secs(59)).is_none()));
-        assert_eq!(quota.take(t + Duration::from_secs(60)), Some(5), "how many were dropped, with the next one");
+        assert_eq!(
+            quota.take(t + Duration::from_secs(60)),
+            Some(5),
+            "how many were dropped, with the next one"
+        );
         assert_eq!(quota.take(t + Duration::from_secs(60)), Some(0));
     }
 
@@ -527,8 +604,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn each_client_gets_a_turn_credential_of_its_own() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("ice-servers.json"), r#"[{"urls": ["stun:stun.example.org"]}]"#).unwrap();
-        let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        std::fs::write(
+            dir.path().join("ice-servers.json"),
+            r#"[{"urls": ["stun:stun.example.org"]}]"#,
+        )
+        .unwrap();
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         let srv = Server {
             data_dir: dir.path().into(),
             groups_dir: dir.path().into(),
@@ -541,7 +626,8 @@ mod tests {
         };
         srv.ice.update().await;
         srv.refresh_ice().await;
-        let stun = serde_json::json!({"credentialType": "password", "urls": ["stun:stun.example.org"]});
+        let stun =
+            serde_json::json!({"credentialType": "password", "urls": ["stun:stun.example.org"]});
         let tag = |user: &str| user.split_once(':').unwrap().1.to_owned();
         let turn = |username, id| {
             let conf = srv.browser_ice(username, id);
@@ -551,27 +637,61 @@ mod tests {
             assert_eq!(servers[1]["urls"][0], format!("turn:127.0.0.1:{port}"));
             tag(servers[1]["username"].as_str().unwrap())
         };
-        let (alice, again, bob, anonymous) = (turn("alice", "c1"), turn("alice", "c2"), turn("bob", "c1"), turn("", "c1"));
+        let (alice, again, bob, anonymous) = (
+            turn("alice", "c1"),
+            turn("alice", "c2"),
+            turn("bob", "c1"),
+            turn("", "c1"),
+        );
         assert_eq!(alice, again, "the user's, whichever client");
         assert!(alice != bob && alice != anonymous && bob != anonymous);
-        assert_ne!(turn("", "c1"), turn("", "c2"), "a client's own, without a username");
+        assert_ne!(
+            turn("", "c1"),
+            turn("", "c2"),
+            "a client's own, without a username"
+        );
         let own = srv.pc_config(vec![]).ice_servers;
         assert_eq!(own.len(), 2);
         assert_eq!(own[0].urls, ["stun:stun.example.org"]);
-        assert!(![&alice, &bob, &anonymous].contains(&&tag(&own[1].username)), "the server's own");
+        assert!(
+            ![&alice, &bob, &anonymous].contains(&&tag(&own[1].username)),
+            "the server's own"
+        );
         let whip = srv.ice_servers(Holder::Client("w1"));
         assert_eq!(tag(&whip[1].username), turn("", "w1"));
         srv.ice.turn_server().stop().await.unwrap();
-        assert_eq!(srv.browser_ice("alice", "c1")["iceServers"].as_array().unwrap().len(), 1, "stopped: none");
+        assert_eq!(
+            srv.browser_ice("alice", "c1")["iceServers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "stopped: none"
+        );
     }
 
     #[test]
     fn go_style_flags() {
-        let f = parse_flags(args("-http :9000 --insecure -turn= -data=/tmp/d -relay-only=false")).unwrap();
-        assert_eq!((f.http.as_str(), f.insecure, f.turn.as_str(), f.data.as_str(), f.relay_only), (":9000", true, "", "/tmp/d", false));
+        let f = parse_flags(args(
+            "-http :9000 --insecure -turn= -data=/tmp/d -relay-only=false",
+        ))
+        .unwrap();
+        assert_eq!(
+            (
+                f.http.as_str(),
+                f.insecure,
+                f.turn.as_str(),
+                f.data.as_str(),
+                f.relay_only
+            ),
+            (":9000", true, "", "/tmp/d", false)
+        );
         assert!(parse_flags(args("-nope")).is_err());
         assert!(parse_flags(args("-http")).is_err());
-        assert_eq!(parse_udp_range("10000-20000").unwrap(), (Some((10000, 20000)), None));
+        assert_eq!(
+            parse_udp_range("10000-20000").unwrap(),
+            (Some((10000, 20000)), None)
+        );
         assert_eq!(parse_udp_range("8443").unwrap(), (None, Some(8443)));
         assert!(parse_udp_range("20-10").is_err());
     }
