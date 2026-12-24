@@ -77,6 +77,11 @@ limits against abuse that Galène doesn't have.
   the viewers' packet loss only, not their browsers' receive estimates (REMB). Such an estimate
   follows what the browser receives, and a screen sends next to nothing while it is still, so
   Galène holds each change of a shared screen to its minimum of 200 kbit/s, on any link.
+- Video sent to a subscriber carries the time each packet leaves (the abs-send-time header
+  extension), from which Chromium estimates its link. Galène sends none, so Chromium compares
+  arrivals with the pictures' own times, and can take a large picture for a slow link.
+- A publisher is told at once when its subscribers can take less than before. Galène tells it
+  once a second, whether they can take more or less.
 - Remote mDNS (`.local`) candidates are always resolved, and `-mdns` does nothing. Galène
   resolves them only with `-mdns`.
 

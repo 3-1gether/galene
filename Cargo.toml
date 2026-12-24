@@ -10,16 +10,16 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/3-1gether/galene"
 
 [workspace.dependencies]
-galene-config = { path = "crates/config", version = "0.5.0" }
-galene-diskwriter = { path = "crates/diskwriter", version = "0.5.0" }
-galene-ice = { path = "crates/ice", version = "0.5.0" }
-galene-rtputil = { path = "crates/rtputil", version = "0.5.0" }
+galene-config = { path = "crates/config", version = "0.5.1" }
+galene-diskwriter = { path = "crates/diskwriter", version = "0.5.1" }
+galene-ice = { path = "crates/ice", version = "0.5.1" }
+galene-rtputil = { path = "crates/rtputil", version = "0.5.1" }
 jiff = "1.1.1"
 parking_lot = "0.13.0"
 

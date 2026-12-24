@@ -29,12 +29,15 @@ use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication
 use rtc::rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
 use rtc::rtcp::receiver_report::ReceiverReport;
 use rtc::rtcp::sender_report::SenderReport;
+use rtc::rtp::extension::abs_send_time_extension::AbsSendTimeExtension;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
-    RTCRtpEncodingParameters, RtpCodecKind,
+    RTCRtpEncodingParameters, RTCRtpHeaderExtensionCapability, RtpCodecKind,
 };
 use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 use rtc::sansio::Protocol;
+use rtc::sdp::extmap::ABS_SEND_TIME_URI;
+use rtc::shared::marshal::Marshal;
 use rtc::{rtcp, rtp};
 use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::JoinHandle;
@@ -388,6 +391,159 @@ impl Interceptor for ReportTap {
     fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
 }
 
+/// Stamps every video packet with the time it leaves for the subscriber (abs-send-time), resent
+/// ones too. Without it Chromium compares arrivals with the pictures' own times, takes a large
+/// picture that was sent spread out for a slow link, and asks for less than the link carries.
+struct SendTime {
+    start: Instant,
+    /// The extension's id for each stream sent (by SSRC) whose subscriber accepted it.
+    ids: HashMap<u32, u8>,
+    read: VecDeque<TaggedPacket>,
+    write: VecDeque<TaggedPacket>,
+}
+
+impl SendTime {
+    fn new() -> Self {
+        SendTime {
+            start: Instant::now(),
+            ids: HashMap::new(),
+            read: VecDeque::new(),
+            write: VecDeque::new(),
+        }
+    }
+}
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for SendTime {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = Error;
+    type Time = Instant;
+
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<()> {
+        self.read.push_back(msg);
+        Ok(())
+    }
+    fn poll_read(&mut self) -> Option<TaggedPacket> {
+        self.read.pop_front()
+    }
+    fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<()> {
+        if let Packet::Rtp(p) = &mut msg.message.packet
+            && let Some(&id) = self.ids.get(&p.header.ssrc)
+        {
+            let stamp = abs_send_time(self.start.elapsed()).marshal()?;
+            p.header.set_extension(id, stamp.freeze())?;
+        }
+        self.write.push_back(msg);
+        Ok(())
+    }
+    fn poll_write(&mut self) -> Option<TaggedPacket> {
+        self.write.pop_front()
+    }
+}
+
+impl Interceptor for SendTime {
+    fn bind_local_stream(&mut self, info: &StreamInfo) {
+        let accepted = info
+            .rtp_header_extensions
+            .iter()
+            .find(|e| e.uri == ABS_SEND_TIME_URI);
+        // An id above 14 would need the two-byte header form.
+        if let Some(id) = accepted.and_then(|e| u8::try_from(e.id).ok())
+            && (1..=14).contains(&id)
+        {
+            self.ids.insert(info.ssrc, id);
+        }
+    }
+    fn unbind_local_stream(&mut self, info: &StreamInfo) {
+        self.ids.remove(&info.ssrc);
+    }
+    fn bind_remote_stream(&mut self, _: &StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
+}
+
+/// The published tracks a subscriber's connection sends, by the SSRC sent, for [`CaptureTime`].
+type Sources = Arc<Mutex<HashMap<u32, Weak<UpTrack>>>>;
+
+/// Makes the sender reports for a subscriber say when the publisher captured what it receives, as
+/// the publisher's own reports do; until the publisher's first, there are none. A browser plays
+/// sound and picture together by these. rtc's say when each passed the server instead: when a
+/// publisher's link gets slow its pictures wait longer than its sound, and the lips came late.
+struct CaptureTime {
+    sources: Sources,
+    read: VecDeque<TaggedPacket>,
+    write: VecDeque<TaggedPacket>,
+}
+
+impl CaptureTime {
+    /// `report` with the publisher's clock, or None if that isn't known yet.
+    fn correct(&self, report: &SenderReport) -> Option<SenderReport> {
+        let source = self.sources.lock().get(&report.ssrc)?.upgrade()?;
+        let offset = (*source.sender_report.lock())?;
+        let (ntp, rtp) = offset.after(offset.received.elapsed(), source.codec.clock_rate);
+        Some(SenderReport {
+            ntp_time: ntp,
+            rtp_time: rtp,
+            ..report.clone()
+        })
+    }
+}
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for CaptureTime {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = Error;
+    type Time = Instant;
+
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<()> {
+        self.read.push_back(msg);
+        Ok(())
+    }
+    fn poll_read(&mut self) -> Option<TaggedPacket> {
+        self.read.pop_front()
+    }
+    fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<()> {
+        if let Packet::Rtcp(packets) = &mut msg.message.packet {
+            packets.retain_mut(|p| {
+                let Some(report) = p.as_any().downcast_ref::<SenderReport>() else {
+                    return true;
+                };
+                let corrected = self.correct(report);
+                let known = corrected.is_some();
+                if let Some(report) = corrected {
+                    *p = Box::new(report);
+                }
+                known
+            });
+            if packets.is_empty() {
+                return Ok(());
+            }
+        }
+        self.write.push_back(msg);
+        Ok(())
+    }
+    fn poll_write(&mut self) -> Option<TaggedPacket> {
+        self.write.pop_front()
+    }
+}
+
+impl Interceptor for CaptureTime {
+    fn bind_local_stream(&mut self, _: &StreamInfo) {}
+    fn unbind_local_stream(&mut self, _: &StreamInfo) {}
+    fn bind_remote_stream(&mut self, _: &StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
+}
+
+/// A time as abs-send-time has it: seconds in 24 bits, 18 of them the fraction, so it wraps
+/// every 64 seconds. Only differences count, whatever the start.
+fn abs_send_time(since: Duration) -> AbsSendTimeExtension {
+    let fraction = (u64::from(since.subsec_nanos()) << 18) / 1_000_000_000;
+    AbsSendTimeExtension {
+        timestamp: ((since.as_secs() & 0x3F) << 18) | fraction,
+    }
+}
+
 // ---------- PeerConnection construction ----------
 
 /// rtc's `configure_nack` with a smaller send buffer. Its default keeps 1024 packets per sent
@@ -572,13 +728,22 @@ fn check_candidate(c: &RTCIceCandidateInit, pending: usize) -> Result<()> {
     Ok(())
 }
 
-/// `up`: a publisher's connection (with where to note its receiver reports), which also reports
-/// packet arrivals (transport-cc) so the publisher's delay-based congestion control lowers its
-/// bitrate before queues build up.
+/// Which way a connection carries media.
+enum Direction {
+    /// From a publisher, whose receiver reports are noted here.
+    Up(Reports),
+    /// To a subscriber, from these published tracks.
+    Down(Sources),
+}
+
+/// A publisher's connection also reports packet arrivals (transport-cc) so the publisher's
+/// delay-based congestion control lowers its bitrate before queues build up. A subscriber's
+/// connection tells it when each packet left, for its browser's estimate of the link (see
+/// [`SendTime`]), and when it was captured (see [`CaptureTime`]).
 async fn new_peer_connection(
     cfg: &PeerConnectionConfig,
     mut handler: Handler,
-    up: Option<Reports>,
+    direction: Direction,
 ) -> Result<(Arc<dyn PeerConnection>, Option<u16>)> {
     // Relay-only connections must reach the TURN server themselves, so they skip the mux.
     let relay_only = cfg.transport_policy == TransportPolicy::Relay;
@@ -600,16 +765,40 @@ async fn new_peer_connection(
                     write: VecDeque::new(),
                 },
             );
-    if let Some(reports) = up {
-        registry = interceptor_registry::configure_twcc_receiver_only(registry, &mut media)?.with(
-            Slot::from(9_500),
-            ReportTap {
-                reports,
-                read: VecDeque::new(),
-                write: VecDeque::new(),
-            },
-        );
-    }
+    registry = match direction {
+        Direction::Up(reports) => {
+            interceptor_registry::configure_twcc_receiver_only(registry, &mut media)?.with(
+                Slot::from(9_500),
+                ReportTap {
+                    reports,
+                    read: VecDeque::new(),
+                    write: VecDeque::new(),
+                },
+            )
+        }
+        Direction::Down(sources) => {
+            media.register_header_extension(
+                RTCRtpHeaderExtensionCapability {
+                    uri: ABS_SEND_TIME_URI.to_owned(),
+                },
+                RtpCodecKind::Video,
+                None,
+            )?;
+            registry
+                // Below the report generator (11_000), which writes towards the network.
+                .with(
+                    Slot::from(10_500),
+                    CaptureTime {
+                        sources,
+                        read: VecDeque::new(),
+                        write: VecDeque::new(),
+                    },
+                )
+                // Next to the network, below the NACK responder (4_000), so that resent packets
+                // get the time they are resent.
+                .with(Slot::from(1_500), SendTime::new())
+        }
+    };
     let mut config = RTCConfigurationBuilder::new().with_ice_servers(cfg.ice_servers.clone());
     if relay_only {
         config = config.with_ice_transport_policy(cfg.transport_policy.into());
@@ -873,6 +1062,21 @@ pub struct TimeOffset {
     pub ntp: u64,
     /// The RTP timestamp at that time, in the track's clock-rate units.
     pub rtp: u32,
+    /// When the report came, by this computer's clock.
+    pub received: Instant,
+}
+
+impl TimeOffset {
+    /// The NTP time and RTP timestamp `since` later, for a track of `clock_rate`.
+    fn after(&self, since: Duration, clock_rate: u32) -> (u64, u32) {
+        let ntp = (since.as_nanos() << 32) / 1_000_000_000;
+        let rtp = since.as_nanos() * u128::from(clock_rate) / 1_000_000_000;
+        // Both wrap, NTP's 64 bits in 2036.
+        (
+            self.ntp.wrapping_add(ntp as u64),
+            self.rtp.wrapping_add(rtp as u32),
+        )
+    }
 }
 
 /// One received track, or one simulcast layer of it.
@@ -900,6 +1104,8 @@ pub struct UpTrack {
     packets: OnceLock<broadcast::Sender<rtp::Packet>>,
     last_keyframe_request: Mutex<Option<Instant>>,
     locals: Mutex<Vec<Weak<DownStats>>>,
+    /// Wakes the connection's [`remb_loop`] when a subscriber can take less than before.
+    slower: Arc<Notify>,
     /// Latest sender report, for recording.
     pub sender_report: Mutex<Option<TimeOffset>>,
     /// The rate received from the publisher.
@@ -1053,6 +1259,8 @@ pub struct UpConn {
     on_push: OnPush,
     gathered: watch::Receiver<bool>,
     mux_port: Option<u16>,
+    /// Wakes [`remb_loop`].
+    slower: Arc<Notify>,
     /// What the server last reported to the publisher about each track.
     pub reports: Reports,
 }
@@ -1248,7 +1456,7 @@ pub async fn new_up_conn(
         mux_port: None,
     };
     let reports = Reports::default();
-    let (pc, mux_port) = new_peer_connection(cfg, handler, Some(reports.clone())).await?;
+    let (pc, mux_port) = new_peer_connection(cfg, handler, Direction::Up(reports.clone())).await?;
     let up = Arc::new(UpConn {
         id: id.to_owned(),
         label: label.to_owned(),
@@ -1264,6 +1472,7 @@ pub async fn new_up_conn(
         on_push,
         gathered,
         mux_port,
+        slower: Arc::default(),
         reports,
     });
     let _ = slot.set(Arc::downgrade(&up));
@@ -1303,7 +1512,7 @@ pub async fn new_up_conn(
     // Announced once its tracks arrive (200 ms after each); this fallback only matters if
     // none ever do, so that subscribers still drop the stream it replaces.
     up.schedule_push_after(Duration::from_secs(2));
-    tokio::spawn(remb_loop(Arc::downgrade(&up)));
+    tokio::spawn(remb_loop(Arc::downgrade(&up), up.slower.clone()));
     Ok(Answered { conn: up, answer })
 }
 
@@ -1347,6 +1556,7 @@ async fn read_loop(up: Arc<UpConn>, remote: Arc<dyn TrackRemote>) {
                             packets: Default::default(),
                             last_keyframe_request: Mutex::new(None),
                             locals: Mutex::new(vec![]),
+                            slower: up.slower.clone(),
                             sender_report: Mutex::new(None),
                             rate: RateEstimator::default(),
                             keyframe: Mutex::new(vec![]),
@@ -1377,6 +1587,7 @@ async fn read_loop(up: Arc<UpConn>, remote: Arc<dyn TrackRemote>) {
                         *l.sender_report.lock() = Some(TimeOffset {
                             ntp: sr.ntp_time,
                             rtp: sr.rtp_time,
+                            received: Instant::now(),
                         });
                     }
                 }
@@ -1392,10 +1603,13 @@ async fn read_loop(up: Arc<UpConn>, remote: Arc<dyn TrackRemote>) {
     }
 }
 
-/// Every second, tell the publisher how much its subscribers can take (sendUpRTCP in Go).
-async fn remb_loop(up: Weak<UpConn>) {
+/// Tells the publisher how much its subscribers can take (sendUpRTCP in Go): every second, and
+/// at once when that falls, since what is sent too fast until then waits in a queue on the
+/// subscriber's link, with the sound behind it. At most ten times a second.
+async fn remb_loop(up: Weak<UpConn>, slower: Arc<Notify>) {
     loop {
-        time::sleep(Duration::from_secs(1)).await;
+        time::sleep(Duration::from_millis(100)).await;
+        let _ = time::timeout(Duration::from_millis(900), slower.notified()).await;
         let Some(up) = up.upgrade() else { return };
         if up.closed.load(Relaxed) {
             return;
@@ -1473,6 +1687,7 @@ pub struct DownConn {
     pub peer_connection: Arc<dyn PeerConnection>,
     /// The tracks sent, in the order they were added.
     pub tracks: Vec<DownTrack>,
+    sources: Sources,
     /// What the subscriber asked of this stream in a `requestStream` (`audio`, `video`,
     /// `video-low`); `None` for what it asks of every stream (`request`).
     pub requested: Option<Vec<String>>,
@@ -1528,12 +1743,15 @@ impl DownConn {
             gathered,
             mux_port: None,
         };
-        let (pc, mux_port) = new_peer_connection(cfg, handler, None).await?;
+        let sources = Sources::default();
+        let (pc, mux_port) =
+            new_peer_connection(cfg, handler, Direction::Down(sources.clone())).await?;
         Ok(DownConn {
             id: remote.id.clone(),
             remote,
             peer_connection: pc,
             tracks: vec![],
+            sources,
             requested: None,
             negotiation: Negotiation::Unneeded,
             have_local_offer: false,
@@ -1572,6 +1790,7 @@ impl DownConn {
                 continue;
             }
             let t = self.tracks.remove(i);
+            self.sources.lock().remove(&t.sink.ssrc);
             self.peer_connection.remove_track(&t.sender).await?;
             changed = true;
         }
@@ -1660,6 +1879,7 @@ impl DownConn {
             state: Mutex::new(SinkState::default()),
             bound: Notify::new(),
         });
+        self.sources.lock().insert(ssrc, Arc::downgrade(&remote));
         remote.sinks.lock().push(sink.clone());
         let task = tokio::spawn(read_feedback(remote.clone(), sink.clone()));
         self.tracks.push(DownTrack {
@@ -1987,7 +2207,11 @@ async fn read_feedback(up: Arc<UpTrack>, sink: Arc<DownSink>) {
                         up.request_keyframe();
                     }
                 } else if let Some(remb) = a.downcast_ref::<ReceiverEstimatedMaximumBitrate>() {
+                    let before = stats.bitrate_limit().bitrate;
                     stats.max_remb_bitrate.set((remb.bitrate + 0.5) as u64);
+                    if stats.bitrate_limit().bitrate < before {
+                        up.slower.notify_one();
+                    }
                 } else if let Some(rr) = a.downcast_ref::<ReceiverReport>() {
                     for r in &rr.reports {
                         if r.ssrc != ssrc {
@@ -2021,6 +2245,10 @@ async fn read_feedback(up: Arc<UpTrack>, sink: Arc<DownSink>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rtc::interceptor::{AttributedPacket, RTPHeaderExtension};
+    use rtc::shared::TransportContext;
+    use rtc::shared::marshal::Unmarshal;
+    use std::thread;
 
     #[test]
     fn payload_types_match_galene() {
@@ -2036,6 +2264,112 @@ mod tests {
         );
         assert_eq!(codec_payload_type("audio/opus", ""), Some(111));
         assert!(media_engine(&["vp8".into(), "vp9".into(), "h264".into(), "opus".into()]).is_ok());
+    }
+
+    #[test]
+    fn a_time_offset_goes_on_at_the_clock_rate_and_wraps() {
+        let offset = TimeOffset {
+            ntp: 5 << 32,
+            rtp: u32::MAX - 44_999,
+            received: Instant::now(),
+        };
+        // One and a half seconds of video: 135,000 ticks of 1/90,000 s, past the wrap at 45,000.
+        assert_eq!(
+            offset.after(Duration::from_millis(1_500), 90_000),
+            ((6 << 32) + (1 << 31), 90_000)
+        );
+        assert_eq!(
+            offset.after(Duration::ZERO, 48_000),
+            (offset.ntp, offset.rtp)
+        );
+        // A day without another report: RTP time wraps many times.
+        let day = 24 * 3_600;
+        assert_eq!(
+            offset.after(Duration::from_secs(day), 90_000).0,
+            (5 + day) << 32
+        );
+    }
+
+    #[test]
+    fn no_sender_report_before_the_publishers_own() {
+        let mut capture = CaptureTime {
+            sources: Sources::default(),
+            read: VecDeque::new(),
+            write: VecDeque::new(),
+        };
+        let mut sent = |packets: Vec<Box<dyn rtcp::Packet>>| {
+            capture
+                .handle_write(TaggedPacket {
+                    now: Instant::now(),
+                    transport: TransportContext::default(),
+                    message: AttributedPacket::new(Packet::Rtcp(packets)),
+                })
+                .unwrap();
+            capture.poll_write().map(|m| match m.message.packet {
+                Packet::Rtcp(packets) => packets.len(),
+                Packet::Rtp(_) | _ => unreachable!("RTCP stays RTCP"),
+            })
+        };
+        let report = || Box::new(SenderReport::default());
+        assert_eq!(sent(vec![report()]), None);
+        // What else is in the packet goes on.
+        let pli = Box::new(PictureLossIndication::default());
+        assert_eq!(sent(vec![report(), pli]), Some(1));
+    }
+
+    #[test]
+    fn send_times_wrap_every_64_seconds() {
+        let stamp = |millis| abs_send_time(Duration::from_millis(millis)).timestamp;
+        assert_eq!(stamp(0), 0);
+        assert_eq!(stamp(1_500), 3 << 17);
+        assert_eq!(stamp(63_999), (64 << 18) - 263);
+        assert_eq!(stamp(64_000), 0);
+        assert_eq!(stamp(65_500), stamp(1_500));
+    }
+
+    #[test]
+    fn a_video_packet_leaves_with_its_send_time_if_the_subscriber_takes_it() {
+        let info = |ssrc, uri: &str, id| StreamInfo {
+            ssrc,
+            rtp_header_extensions: vec![RTPHeaderExtension {
+                uri: uri.to_owned(),
+                id,
+            }],
+            ..Default::default()
+        };
+        let mut send_time = SendTime::new();
+        send_time.bind_local_stream(&info(1, ABS_SEND_TIME_URI, 5));
+        send_time.bind_local_stream(&info(2, "urn:ietf:params:rtp-hdrext:sdes:mid", 5));
+        send_time.bind_local_stream(&info(3, ABS_SEND_TIME_URI, 15));
+
+        let mut sent = |ssrc| {
+            let packet = rtp::Packet {
+                header: rtp::Header {
+                    ssrc,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            send_time
+                .handle_write(TaggedPacket {
+                    now: Instant::now(),
+                    transport: TransportContext::default(),
+                    message: AttributedPacket::new(Packet::Rtp(packet)),
+                })
+                .unwrap();
+            let Packet::Rtp(p) = send_time.poll_write().unwrap().message.packet else {
+                unreachable!("a media packet stays one")
+            };
+            let stamp = p.header.get_extension(5);
+            stamp.map(|mut b| AbsSendTimeExtension::unmarshal(&mut b).unwrap().timestamp)
+        };
+        let first = sent(1).unwrap();
+        thread::sleep(Duration::from_millis(5));
+        // The same packet again, as the NACK responder resends it: a new time.
+        assert!(sent(1).unwrap() > first);
+        assert_eq!(sent(2), None);
+        assert_eq!(sent(3), None);
+        assert_eq!(sent(4), None);
     }
 
     #[test]

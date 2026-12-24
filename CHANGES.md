@@ -3,7 +3,21 @@
 Each version of the six crates (galene, galene-config, galene-ice, galene-rtputil,
 galene-diskwriter, galenectl), newest first. They are released together, with one version.
 
-## Unreleased
+## 0.5.1 (2026-12-24)
+
+For calls on shaky connections; no breaking change.
+
+- Video sent to a subscriber carries the time each packet leaves (the abs-send-time header
+  extension), if the subscriber accepts it. Without it, Chromium estimates the link from the
+  pictures' own times, and a large picture that its sender spread out looked like a slow link: on
+  a fast one with no loss, a call could sink from over 1 Mbit/s to under 0.2 and stay there.
+- The sender reports a subscriber gets say when the publisher captured its sound and pictures, as
+  Galène's do. They said when each passed the server, so when the publisher's link got slow and
+  its pictures waited longer than its sound, browsers played the lips late. `TimeOffset` has a new
+  field, `received`.
+- When a subscriber can take less than before, the publisher is told at once (at most ten times a
+  second), no longer up to a second later: what is sent too fast until then waits in a queue on
+  the subscriber's link, and the sound waits behind it.
 
 ## 0.5.0 (2026-12-21)
 
