@@ -55,7 +55,15 @@ url = "2"
 webrtc = "0.21.3"
 
 [dev-dependencies]
+nix = { version = "0.31.4", features = ["signal"] }
 tempfile = "3"
+tokio-tungstenite = "0.29"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider"] }
+
+# The test is a program built on the library as well: it needs a main function of its own.
+[[test]]
+name = "app"
+harness = false
 
 [lints]
 workspace = true

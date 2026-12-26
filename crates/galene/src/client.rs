@@ -206,16 +206,7 @@ impl WebClient {
         let _ = self.actions.send(a);
     }
     fn peer_connection_config(&self) -> PeerConnectionConfig {
-        let group = self.group();
-        let mut codecs = group
-            .as_ref()
-            .map(|g| g.description().codecs.clone())
-            .unwrap_or_default();
-        if codecs.is_empty()
-            && let Some(g) = &group
-        {
-            codecs = (crate::app().codecs)(&g.name);
-        }
+        let codecs = self.group().map(|g| g.codecs()).unwrap_or_default();
         crate::server().peer_connection_config(codecs)
     }
     fn sink(self: &Arc<Self>) -> EventSink {

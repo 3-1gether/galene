@@ -3,6 +3,16 @@
 Each version of the six crates (galene, galene-config, galene-ice, galene-rtputil,
 galene-diskwriter, galenectl), newest first. They are released together, with one version.
 
+## 0.5.2 (2026-12-26)
+
+- Whoever starts watching a stream gets its last whole picture first, as intended. It was sent
+  before the connection to the subscriber was ready, and lost, so the video stayed black until
+  the subscriber's browser asked for another one.
+- A WHIP broadcast may use the codecs an app chooses for a group (`App::codecs`), as the web
+  client does. With an app that chose H.264, for example, the video of a broadcast was missing.
+- New tests start the real program and take part as people's browsers, broadcasting software and
+  administration tools do (`crates/galene/tests`).
+
 ## 0.5.1 (2026-12-24)
 
 For calls on shaky connections; no breaking change.

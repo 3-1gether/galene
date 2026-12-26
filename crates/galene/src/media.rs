@@ -49,7 +49,8 @@ use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
     RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceConnectionState, RTCIceGatheringState,
-    RTCIceServer, RTCPeerConnectionIceEvent, RTCSessionDescription, Registry,
+    RTCIceServer, RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSessionDescription,
+    Registry,
 };
 use webrtc::rtp_transceiver::RtpSender;
 
@@ -572,6 +573,8 @@ struct Handler {
     sink: EventSink,
     /// Set once the connection is made; never for a down connection.
     up: Arc<OnceLock<Weak<UpConn>>>,
+    /// Set once media can flow; until then webrtc takes packets to send and drops them.
+    connected: Arc<AtomicBool>,
     gathered: watch::Sender<bool>,
     /// The connection's private UDP port when the single-port mux is on.
     mux_port: Option<u16>,
@@ -605,6 +608,11 @@ impl PeerConnectionEventHandler for Handler {
             (self.sink)(PeerConnectionEvent::Failed {
                 id: self.id.clone(),
             });
+        }
+    }
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        if state == RTCPeerConnectionState::Connected {
+            self.connected.store(true, Relaxed);
         }
     }
     async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
@@ -1452,6 +1460,7 @@ pub async fn new_up_conn(
         id: id.to_owned(),
         sink,
         up: slot.clone(),
+        connected: Arc::default(),
         gathered: gathered_tx,
         mux_port: None,
     };
@@ -1685,6 +1694,7 @@ pub struct DownConn {
     pub remote: Arc<UpConn>,
     /// The WebRTC connection to the subscriber.
     pub peer_connection: Arc<dyn PeerConnection>,
+    connected: Arc<AtomicBool>,
     /// The tracks sent, in the order they were added.
     pub tracks: Vec<DownTrack>,
     sources: Sources,
@@ -1736,10 +1746,12 @@ impl DownConn {
         sink: EventSink,
     ) -> Result<Self> {
         let gathered = watch::channel(false).0;
+        let connected = Arc::<AtomicBool>::default();
         let handler = Handler {
             id: remote.id.clone(),
             sink,
             up: Arc::default(),
+            connected: connected.clone(),
             gathered,
             mux_port: None,
         };
@@ -1750,6 +1762,7 @@ impl DownConn {
             id: remote.id.clone(),
             remote,
             peer_connection: pc,
+            connected,
             tracks: vec![],
             sources,
             requested: None,
@@ -1876,6 +1889,7 @@ impl DownConn {
             pt,
             stats: stats.clone(),
             limit_sid: limit_sid.clone(),
+            connected: self.connected.clone(),
             state: Mutex::new(SinkState::default()),
             bound: Notify::new(),
         });
@@ -2108,6 +2122,8 @@ struct DownSink {
     pt: u8,
     stats: Arc<DownStats>,
     limit_sid: Arc<AtomicBool>,
+    /// The connection's (see [`Handler`]).
+    connected: Arc<AtomicBool>,
     state: Mutex<SinkState>,
     /// Signalled when writes start succeeding, so that `read_feedback` starts reading.
     bound: Notify,
@@ -2143,6 +2159,10 @@ impl DownSink {
         let mut st = self.state.lock();
         let layers = SpatialLayers::of(&self.limit_sid);
         if !st.bound {
+            // Until the subscriber's connection is there, what is written is lost.
+            if !self.connected.load(Relaxed) {
+                return;
+            }
             // Until the subscriber's transceiver is bound, writes fail. Probe with
             // the start of the cached keyframe so the subscriber can decode at once.
             let backlog = up.keyframe_until(p.header.sequence_number);

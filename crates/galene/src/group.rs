@@ -238,6 +238,17 @@ impl Group {
         self.inner.lock().description.clone()
     }
 
+    /// The codecs to negotiate, by Galène's names: those of the description, or else the app's;
+    /// empty for VP8 and Opus.
+    pub(crate) fn codecs(&self) -> Vec<String> {
+        let listed = self.description().codecs.clone();
+        if listed.is_empty() {
+            (crate::app().codecs)(&self.name)
+        } else {
+            listed
+        }
+    }
+
     /// The lock's message if the group is locked (an empty one for the default message), or
     /// `None`.
     pub fn locked(&self) -> Option<String> {

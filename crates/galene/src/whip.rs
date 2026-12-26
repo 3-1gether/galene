@@ -332,7 +332,7 @@ async fn endpoint_inner(name: &str, req: Request) -> Response {
             c.push_conn(&gg, &up.id, Some(up.clone()), up.tracks(), "");
         }
     });
-    let cfg = crate::server().peer_connection_config(g.description().codecs.clone());
+    let cfg = crate::server().peer_connection_config(g.codecs());
     let username = client.username();
     let up = match media::new_up_conn(&cfg, &id, "", &id, &username, offer, sink, on_push).await {
         Ok(answered) => answered.conn,
